@@ -1,0 +1,974 @@
+# Dropbox-like 文件同步系統 — 技術設計文檔
+
+| 項目 | 內容 |
+|------|------|
+| 狀態 | 草稿 v0.1 |
+| 日期 | 2026-11-30 |
+| 目標規模 | 中型多用戶（數千～數萬用戶，可水平擴展） |
+| 技術棧 | Go（伺服器與客戶端）、PostgreSQL、Redis、S3 相容物件儲存 |
+
+---
+
+## 目錄
+
+1. [概述](#1-概述)
+2. [需求](#2-需求)
+3. [整體架構](#3-整體架構)
+4. [分塊與去重](#4-分塊與去重)
+5. [資料模型](#5-資料模型)
+6. [同步協議](#6-同步協議)
+7. [客戶端設計](#7-客戶端設計)
+8. [分享與權限](#8-分享與權限)
+9. [安全](#9-安全)
+10. [可靠性與擴展](#10-可靠性與擴展)
+11. [可觀測性](#11-可觀測性)
+12. [部署與開發環境](#12-部署與開發環境)
+13. [專案結構與里程碑](#13-專案結構與里程碑)
+14. [風險與待決問題](#14-風險與待決問題)
+
+---
+
+## 1. 概述
+
+### 1.1 目標
+
+建立一套讓使用者在多台裝置之間自動、可靠地同步檔案的系統：使用者把檔案放進本地的同步資料夾，系統負責把變更送到雲端，再送到該使用者（以及分享對象）的其他裝置。
+
+設計上最重要的三件事，依優先順序：
+
+1. **不遺失資料**：任何情況下（斷線、衝突、當機）都不能悄悄覆蓋或刪除使用者的資料。
+2. **最終一致**：所有裝置最後都會收斂到相同狀態。
+3. **有效率**：只傳輸變更的部分，重複內容只存一份。
+
+### 1.2 非目標（MVP 不做）
+
+- 即時協作編輯（如 Google Docs 式的多人同時編輯同一檔案）
+- 端對端加密（伺服器端仍可讀取內容，以支援去重與 Web 預覽）
+- 行動端 App（iOS / Android）
+- 多區域（multi-region）部署
+- LAN 內裝置間直接同步（LAN sync）
+- 智慧同步 / 隨選下載（placeholder 檔案、開啟時才下載）：已決定不做，所有已選擇同步的檔案都完整下載到本地
+
+### 1.3 名詞表
+
+| 名詞 | 定義 |
+|------|------|
+| **Namespace** | 一棵獨立的檔案樹，是同步與權限的基本單位。每個用戶有一個 root namespace，每個分享資料夾也是一個獨立 namespace。 |
+| **Block** | 檔案依內容切出來的片段（平均 4 MB），以 SHA-256 識別，是儲存與傳輸的最小單位。 |
+| **Blocklist** | 組成某個檔案版本的 block hash 有序列表。 |
+| **Revision (rev)** | 檔案的某個版本，每次修改產生新 rev。 |
+| **Journal** | 每個 namespace 的變更日誌，序號（seq）單調遞增。 |
+| **Cursor** | 客戶端在某 namespace 已同步到的 journal 位置。 |
+
+---
+
+## 2. 需求
+
+### 2.1 功能需求
+
+| # | 需求 | 說明 |
+|---|------|------|
+| F1 | 多裝置雙向同步 | 任一裝置的新增 / 修改 / 刪除 / 改名 / 移動，自動同步到其他裝置 |
+| F2 | 離線編輯 | 離線期間的變更在恢復連線後自動同步 |
+| F3 | 衝突處理 | 同一檔案在多處同時修改時，保留所有版本、不遺失資料 |
+| F4 | 選擇性同步 | 使用者可選擇某些資料夾不同步到本機 |
+| F5 | 版本歷史 | 保留 30 天內的檔案歷史版本，可還原 |
+| F6 | 回收站 | 刪除的檔案 30 天內可還原 |
+| F7 | 分享資料夾 | 邀請其他用戶共用資料夾，權限分唯讀 / 可寫 |
+| F8 | Web 存取 | 透過瀏覽器瀏覽、上傳、下載檔案 |
+
+### 2.2 非功能需求
+
+| 項目 | 目標 |
+|------|------|
+| 單檔大小上限 | 50 GB |
+| 變更傳播延遲 | 小檔案從 commit 到其他在線裝置收到通知 < 2 秒（P95） |
+| 可用性 | 99.9%（每月停機 < 44 分鐘） |
+| 資料持久性 | 依賴物件儲存（GCS 設計為 11 個 9） |
+| 斷點續傳 | 以 block 為單位，中斷後不需從頭開始 |
+| 客戶端資源 | 閒置時 CPU < 1%、記憶體 < 150 MB（10 萬個檔案） |
+
+### 2.3 容量估算
+
+假設：5 萬註冊用戶、日活 30%、每人平均 20 GB、平均 10 萬個檔案、每人每天約 200 次檔案變更。
+
+| 項目 | 估算 |
+|------|------|
+| 邏輯儲存量 | 50,000 × 20 GB ≈ **1 PB** |
+| 去重後實際儲存（每用戶去重，假設節省 ~28%） | ≈ **0.72 PB**，加上 30 天版本歷史約 +15% |
+| Metadata 列數 | 50,000 × 100,000 ≈ **50 億**筆 file 記錄（需分區 / 分片） |
+| Commit QPS | 15,000 日活 × 200 / 86,400 ≈ 35 QPS 平均，尖峰抓 10 倍 ≈ **350 QPS** |
+| 長連線數 | 日活用戶 × 平均 1.5 台在線裝置 ≈ **2.5 萬**條 WebSocket |
+| 上傳頻寬 | 每日新增約 1% 資料量 ≈ 10 TB/天 ≈ 平均 1 Gbps，尖峰 3–5 Gbps |
+
+結論：metadata 層的瓶頸在**資料量**而非 QPS；block 層的瓶頸在**頻寬**，因此讓客戶端直接與物件儲存傳輸，不經應用伺服器。
+
+---
+
+## 3. 整體架構
+
+```mermaid
+flowchart LR
+    subgraph Client["客戶端 (Go daemon)"]
+        W[Watcher] --> I[Indexer<br/>本地 SQLite]
+        I --> SE[Sync Engine]
+        SE --> T[Transfer<br/>上傳/下載]
+    end
+
+    subgraph Edge["邊緣層"]
+        GW[API Gateway<br/>TLS / JWT / 限流]
+    end
+
+    subgraph Services["應用服務 (無狀態, 可水平擴展)"]
+        MS[Metadata Service]
+        BS[Block Service]
+        NS[Notification Service]
+        AS[Auth Service]
+    end
+
+    subgraph Storage["儲存層"]
+        PG[(PostgreSQL<br/>metadata)]
+        RD[(Redis<br/>Pub/Sub + 快取)]
+        OS[(物件儲存<br/>MinIO 本地 / GCS 正式)]
+    end
+
+    subgraph Workers["背景工作"]
+        GC[Block GC]
+        VC[版本清理]
+        TH[縮圖 / 預覽]
+    end
+
+    SE -- gRPC --> GW
+    SE -. WebSocket .-> GW
+    T -- presigned URL<br/>直傳 --> OS
+    GW --> MS & BS & NS & AS
+    MS --> PG
+    MS -- 發布變更 --> RD
+    NS -- 訂閱 --> RD
+    BS --> PG
+    BS -- 簽發 URL --> OS
+    GC & VC --> PG & OS
+    TH --> OS
+```
+
+### 3.1 元件職責
+
+| 元件 | 職責 | 狀態 |
+|------|------|------|
+| **Client daemon** | 監看本地檔案、維護本地索引、執行同步決策、傳輸 block | 本地 SQLite |
+| **API Gateway** | TLS 終結、路由由環境提供（本地直連、GKE 用 Gateway + Cloud Armor）；JWT 驗證與限流寫在應用程式的 gRPC interceptor 內（見 §12.1） | 無 |
+| **Auth Service** | 登入、裝置授權、token 簽發與撤銷 | PostgreSQL |
+| **Metadata Service** | 檔案樹、revision、journal、權限檢查；所有 metadata 寫入的唯一入口 | 無（狀態在 PG） |
+| **Block Service** | 查詢哪些 block 缺少、簽發 presigned URL、驗證上傳完成 | 無（狀態在 PG / S3） |
+| **Notification Service** | 維持客戶端 WebSocket 長連線，namespace 有變更時推送訊號 | 連線狀態（在記憶體，可丟失） |
+| **PostgreSQL** | metadata 的唯一真實來源（source of truth） | 主從 + 讀副本 |
+| **Redis** | 變更通知的 Pub/Sub；熱點 metadata 快取 | 可丟失 |
+| **物件儲存** | 存放 block 內容，key 為 block hash | 持久 |
+
+### 3.2 關鍵設計原則
+
+- **Metadata 與內容分離**：metadata 走小而頻繁的 RPC，內容走大流量的物件儲存直傳。
+- **Journal 是唯一的同步依據**：通知只是「提示」，客戶端永遠透過拉取 journal 取得真實變更，通知丟失只會延遲而不會出錯。
+- **先上傳 block，後提交 metadata**：commit 成功時，該版本所需的所有 block 必定已存在，其他裝置看到的任何版本都能完整下載。
+
+---
+
+## 4. 分塊與去重
+
+### 4.1 內容定義分塊（CDC）
+
+採用 **FastCDC**：
+
+| 參數 | 值 |
+|------|----|
+| 最小 block | 1 MB |
+| 平均 block | 4 MB |
+| 最大 block | 16 MB |
+
+為什麼不用固定大小分塊：在檔案中間插入 1 byte，固定分塊會讓之後所有 block 的邊界位移、全部重傳；CDC 依內容決定切點，只有插入點附近 1–2 個 block 會改變。
+
+小於 1 MB 的檔案視為單一 block。
+
+### 4.2 Block 識別與去重
+
+- **Block ID = SHA-256(原始內容)**，物件儲存 key 為 `blocks/{user_id}/{hash[0:2]}/{hash}`。
+- **每用戶去重**：去重範圍限定在同一用戶（block 的擁有者 = 上傳者）。同一用戶的相同內容只存一份；不同用戶即使內容相同也各存一份。`blocks` 以 `(user_id, hash)` 為主鍵，`refcount` 記錄被多少 revision 引用。
+- 每個 revision 記錄 `block_owner_id`（提交該版本的用戶），其 blocklist 中的 hash 一律解讀為該用戶的 block。分享資料夾中，成員 B 修改檔案時只能沿用 B 自己已有的 block，缺少的由 B 上傳；其他成員下載時依 `block_owner_id` 取得 block。`RestoreRevision` 沿用被還原版本的 `block_owner_id`。
+- 上傳前客戶端呼叫 `CommitFile`，伺服器回傳缺少的 block，客戶端只上傳那些。
+- 伺服器在客戶端回報上傳完成後，**重新計算 hash 驗證**（由 Block Service 抽樣或全量驗證，防止客戶端謊報 hash 污染分享資料夾中其他成員看到的檔案）。
+
+> 為什麼不用全域去重：全域去重存在隱私側通道（可透過「是否需要上傳」推測某內容是否已存在於系統中）。每用戶去重讓「需要上傳哪些 block」只反映用戶自己的資料，代價是儲存成本約 +20%。見 [§14](#14-風險與待決問題) R2。
+
+### 4.3 壓縮與加密
+
+- 傳輸與儲存前用 **zstd**（level 3）壓縮；若壓縮後體積 > 原始的 95%（如已壓縮的 jpg/mp4/zip）則存原始內容，以 header flag 標示。
+- Hash 以**壓縮前**內容計算，確保去重不受壓縮設定影響。
+- 靜態加密使用物件儲存的伺服器端加密（GCS 預設加密，需要時改用 CMEK）。
+
+---
+
+## 5. 資料模型
+
+### 5.1 ER 概觀
+
+```mermaid
+erDiagram
+    users ||--o{ devices : owns
+    users ||--|| namespaces : "root namespace"
+    namespaces ||--o{ namespace_members : has
+    users ||--o{ namespace_members : joins
+    namespaces ||--o{ files : contains
+    files ||--o{ file_revisions : has
+    namespaces ||--o{ journal : logs
+    file_revisions }o--o{ blocks : references
+```
+
+### 5.2 Schema
+
+```sql
+CREATE TABLE users (
+    user_id        BIGSERIAL PRIMARY KEY,
+    email          TEXT UNIQUE NOT NULL,
+    password_hash  TEXT NOT NULL,          -- argon2id
+    root_ns_id     BIGINT NOT NULL,
+    quota_bytes    BIGINT NOT NULL,
+    used_bytes     BIGINT NOT NULL DEFAULT 0,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE devices (
+    device_id      UUID PRIMARY KEY,
+    user_id        BIGINT NOT NULL REFERENCES users,
+    name           TEXT NOT NULL,          -- 用於衝突副本命名
+    platform       TEXT NOT NULL,          -- windows / macos / linux / web
+    last_seen_at   TIMESTAMPTZ,
+    revoked_at     TIMESTAMPTZ
+);
+
+CREATE TABLE namespaces (
+    ns_id          BIGSERIAL PRIMARY KEY,
+    kind           TEXT NOT NULL,          -- 'root' | 'shared'
+    owner_id       BIGINT NOT NULL REFERENCES users,
+    next_seq       BIGINT NOT NULL DEFAULT 1   -- journal 序號產生器
+);
+
+CREATE TABLE namespace_members (
+    ns_id          BIGINT REFERENCES namespaces,
+    user_id        BIGINT REFERENCES users,
+    role           TEXT NOT NULL,          -- 'owner' | 'editor' | 'viewer'
+    mount_path     TEXT,                   -- 掛載在該成員 root 下的路徑
+    PRIMARY KEY (ns_id, user_id)
+);
+
+-- 以 ns_id 做 hash 分區（PostgreSQL declarative partitioning）
+CREATE TABLE files (
+    ns_id          BIGINT NOT NULL,
+    file_id        UUID NOT NULL,          -- 穩定 ID，改名不變
+    path           TEXT NOT NULL,          -- NFC 正規化
+    path_lower     TEXT NOT NULL,          -- 大小寫不敏感唯一性檢查
+    is_dir         BOOLEAN NOT NULL,
+    latest_rev     BIGINT,
+    is_deleted     BOOLEAN NOT NULL DEFAULT false,
+    deleted_at     TIMESTAMPTZ,
+    PRIMARY KEY (ns_id, file_id)
+) PARTITION BY HASH (ns_id);
+
+CREATE UNIQUE INDEX files_live_path
+    ON files (ns_id, path_lower) WHERE NOT is_deleted;
+
+CREATE TABLE file_revisions (
+    ns_id          BIGINT NOT NULL,
+    file_id        UUID NOT NULL,
+    rev            BIGINT NOT NULL,        -- = 產生此版本的 journal seq
+    size           BIGINT NOT NULL,
+    content_hash   BYTEA NOT NULL,         -- 整檔 hash（blocklist hash 的 hash）
+    blocklist      BYTEA[] NOT NULL,
+    block_owner_id BIGINT NOT NULL,        -- blocklist 所屬的去重範圍（提交者 user_id）
+    client_mtime   TIMESTAMPTZ,            -- 僅供顯示，不用於排序
+    device_id      UUID,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (ns_id, file_id, rev)
+) PARTITION BY HASH (ns_id);
+
+CREATE TABLE journal (
+    ns_id          BIGINT NOT NULL,
+    seq            BIGINT NOT NULL,
+    file_id        UUID NOT NULL,
+    op             TEXT NOT NULL,          -- 'add' | 'modify' | 'delete' | 'move' | 'restore'
+    path           TEXT NOT NULL,          -- 操作後的路徑
+    old_path       TEXT,                   -- move 時的原路徑
+    rev            BIGINT,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (ns_id, seq)
+) PARTITION BY HASH (ns_id);
+
+-- 每用戶去重：同一 hash 在不同用戶下各有一列
+CREATE TABLE blocks (
+    user_id        BIGINT NOT NULL,        -- 擁有者（上傳者）
+    hash           BYTEA NOT NULL,         -- SHA-256
+    size           INT NOT NULL,
+    stored_size    INT NOT NULL,           -- 壓縮後
+    refcount       BIGINT NOT NULL DEFAULT 0,
+    state          TEXT NOT NULL,          -- 'pending' | 'committed' | 'gc_candidate'
+    zero_since     TIMESTAMPTZ,            -- refcount 歸零時間，供 GC 延遲刪除
+    PRIMARY KEY (user_id, hash)
+);
+```
+
+### 5.3 設計說明
+
+- **`file_id` 與路徑分離**：改名 / 移動只更新 `path`，不重傳內容，且版本歷史跟著檔案走。
+- **`rev` 直接使用 journal seq**：天然單調遞增、在 namespace 內唯一，省一個序號產生器。
+- **journal seq 的產生**：在同一個 transaction 內 `UPDATE namespaces SET next_seq = next_seq + 1 ... RETURNING`，以行鎖保證單一 namespace 內的序列化。同一 namespace 的寫入因此是串行的——對個人 namespace 完全足夠；超大分享 namespace 是已知限制（見 §14）。
+- **分區**：三張大表以 `ns_id` hash 分區（初期 64 個分區），同一 namespace 的資料落在同一分區，查詢永遠帶 `ns_id`。正式環境使用 Cloud SQL，不支援 Citus；超過單一實例容量時，改用 AlloyDB 或在應用層依 `ns_id` 分片（見 §12.5）。所有查詢都帶 `ns_id`，正是為了保留分片的空間。
+- **Journal 保留**：journal 會被壓實（compaction）。對超過 90 天的 journal，同一 `file_id` 只保留最後一筆。cursor 落後太多（早於壓實點）的客戶端要做一次完整重新列舉（full resync）。
+
+---
+
+## 6. 同步協議
+
+### 6.1 核心概念：Cursor + 拉取
+
+```mermaid
+sequenceDiagram
+    participant A as 裝置 A
+    participant M as Metadata Service
+    participant R as Redis Pub/Sub
+    participant N as Notification Service
+    participant B as 裝置 B
+
+    B->>N: WebSocket 訂閱 (ns_ids)
+    A->>M: CommitFile(...)
+    M->>M: 寫入 files / revisions / journal (seq=1042)
+    M->>R: PUBLISH ns:17 {seq:1042}
+    R->>N: 訊息
+    N->>B: {ns:17, latest_seq:1042}
+    B->>M: ListChanges(ns=17, cursor=1037)
+    M-->>B: 變更 1038..1042, new_cursor=1042
+```
+
+- 客戶端為每個 namespace 保存 cursor（已處理到的 journal seq）。
+- 通知只帶「該 namespace 最新 seq」，**不帶變更內容**。客戶端若發現 `latest_seq > cursor` 才去拉。
+- 通知遺失、重複、亂序都沒關係：拉取 journal 是冪等的。
+- WebSocket 斷線時，客戶端退回每 60 秒輪詢 `ListChanges`；重連後立即拉一次補齊。
+
+### 6.2 上傳流程
+
+```mermaid
+sequenceDiagram
+    participant C as 客戶端
+    participant M as Metadata Service
+    participant BS as Block Service
+    participant S as 物件儲存
+
+    C->>C: FastCDC 分塊、計算 hash
+    C->>M: CommitFile(ns, path, parent_rev, blocklist, size)
+    M->>BS: 查詢該用戶的 block 中，blocklist 缺少哪些
+    M-->>C: NEED_BLOCKS {missing:[h3,h7], upload_urls:[...]}
+    par 並行上傳
+        C->>S: PUT h3 (presigned URL)
+        C->>S: PUT h7 (presigned URL)
+    end
+    C->>M: CommitFile(同樣參數)
+    M->>BS: 確認 block 皆存在
+    M->>M: Transaction: 檢查 parent_rev → 寫 revision + journal → refcount++
+    M-->>C: OK {rev: 1042}
+```
+
+- **兩階段 commit 是冪等的**：第二次 commit 參數與第一次完全相同；若 block 仍缺，伺服器會再次回傳 `NEED_BLOCKS`。
+- presigned URL 綁定該 block 的 hash 與 Content-Length，有效期 15 分鐘。
+- 大檔案的 block 可分批 commit：客戶端先上傳所有 block，最後一次 commit；中途斷線，已上傳的 block 仍在（狀態 `pending`），續傳時伺服器只回剩下缺的。
+
+### 6.3 下載流程
+
+1. 由 `ListChanges` 取得變更項目（含 rev 與 blocklist）。
+2. 比對本地 block 快取（同一用戶其他檔案中可能已有相同 block，可直接從本地檔案讀取對應範圍）。
+3. 對缺少的 block 呼叫 `GetBlockURLs` 取得 presigned GET URL，並行下載並驗證 hash。
+4. 寫入同步資料夾內的隱藏暫存目錄 `.sync-tmp/`（與目標在同一檔案系統）。
+5. 寫入前再次確認本地目標檔案未在下載期間被修改（比對 Indexer 記錄的 size + mtime + inode）；若被改，轉為衝突處理。
+6. **原子 rename** 到目標路徑，更新本地 synced tree。
+
+### 6.4 衝突處理
+
+採**樂觀並行控制**：`CommitFile` 必須帶 `parent_rev`（客戶端修改時所基於的版本）。
+
+| 情境 | 伺服器行為 | 客戶端行為 |
+|------|------------|------------|
+| `parent_rev == latest_rev` | 接受 | 完成 |
+| `parent_rev != latest_rev`（他人已修改） | 回 `CONFLICT {latest_rev}` | 先下載伺服器版本到原路徑，把本地版本以衝突副本名稱重新提交為新檔案 |
+| 兩邊內容 hash 相同 | 接受（視為無變更，不產生新 rev） | 完成 |
+| 本地修改 vs 遠端刪除 | 回 `CONFLICT {deleted}` | 修改勝出：以新檔案重新上傳到原路徑 |
+| 本地刪除 vs 遠端修改 | 回 `CONFLICT` | 修改勝出：放棄刪除，下載遠端版本 |
+| 兩邊都新增同路徑 | 唯一索引衝突 → `CONFLICT` | 後到者成為衝突副本 |
+| 兩邊改名到同一路徑 | 同上 | 後到者改名為衝突副本 |
+
+**衝突副本命名**：`報告 (小明的 MacBook 的衝突副本 2026-11-30).docx`
+
+原則：**系統永遠不自動丟棄任何一方的內容**，由使用者自行合併。
+
+### 6.5 改名、移動與資料夾
+
+- 改名 / 移動：`MoveFile(ns, file_id, parent_rev, new_path)`，journal 寫一筆 `move`，不涉及 block。
+- 移動資料夾：伺服器在單一 transaction 內更新所有子孫的 `path`，每個子孫各寫一筆 journal（保持客戶端處理邏輯簡單）。超大資料夾（> 10 萬項）改為非同步任務並鎖定該子樹。
+- 跨 namespace 移動（例如從個人資料夾拖進分享資料夾）：實作為「目標 namespace 新增 + 來源 namespace 刪除」，由同一用戶操作時 block 透過去重不需重傳。
+- 客戶端偵測改名：本地 watcher 看到「刪除 A + 新增 B」且 B 的 inode（Windows 為 file ID）與 A 相同，或 content hash 相同且在短時間內發生，則判定為移動。
+
+### 6.6 API 定義
+
+客戶端使用 **gRPC**（HTTP/2、protobuf、雙向串流）；Web 前端使用 **REST/JSON**（由 gateway 以 grpc-gateway 轉換）。
+
+```protobuf
+service MetadataService {
+  rpc ListChanges(ListChangesRequest) returns (ListChangesResponse);
+  rpc ListFolder(ListFolderRequest)   returns (stream FileEntry);      // 首次同步 / full resync
+  rpc CommitFile(CommitFileRequest)   returns (CommitFileResponse);
+  rpc MoveFile(MoveFileRequest)       returns (MoveFileResponse);
+  rpc DeleteFile(DeleteFileRequest)   returns (DeleteFileResponse);
+  rpc ListRevisions(ListRevisionsRequest) returns (ListRevisionsResponse);
+  rpc RestoreRevision(RestoreRevisionRequest) returns (CommitFileResponse);
+}
+
+service BlockService {
+  rpc GetBlockURLs(GetBlockURLsRequest) returns (GetBlockURLsResponse); // 下載用 presigned URL
+}
+
+message ListChangesRequest {
+  int64  ns_id  = 1;
+  int64  cursor = 2;
+  int32  limit  = 3;   // 預設 1000
+}
+message ListChangesResponse {
+  repeated Change changes = 1;
+  int64  new_cursor = 2;
+  bool   has_more   = 3;
+  bool   reset      = 4;   // cursor 太舊，需 full resync
+}
+message Change {
+  string file_id  = 1;
+  string op       = 2;
+  string path     = 3;
+  string old_path = 4;
+  int64  rev      = 5;
+  int64  size     = 6;
+  repeated bytes blocklist = 7;
+  bool   is_dir   = 8;
+}
+
+message CommitFileRequest {
+  int64  ns_id      = 1;
+  string path       = 2;
+  string file_id    = 3;   // 新檔案為空
+  int64  parent_rev = 4;   // 新檔案為 0
+  int64  size       = 5;
+  repeated bytes blocklist = 6;
+  int64  client_mtime_unix_ms = 7;
+}
+message CommitFileResponse {
+  enum Status { OK = 0; NEED_BLOCKS = 1; CONFLICT = 2; QUOTA_EXCEEDED = 3; }
+  Status status = 1;
+  int64  rev    = 2;
+  string file_id = 3;
+  repeated BlockUpload need = 4;   // hash + presigned PUT URL
+  int64  latest_rev = 5;           // CONFLICT 時回傳
+}
+```
+
+**通知通道**（WebSocket，JSON）：
+
+```json
+// 客戶端 → 伺服器
+{"type": "subscribe", "ns_ids": [17, 203]}
+// 伺服器 → 客戶端
+{"type": "changed", "ns_id": 17, "latest_seq": 1042}
+{"type": "ping"}
+```
+
+---
+
+## 7. 客戶端設計
+
+### 7.1 模組
+
+```mermaid
+flowchart TB
+    FS[(本地檔案系統)] --> W[Watcher<br/>fsnotify + 定期掃描]
+    W -->|路徑事件, debounce 500ms| IX[Indexer<br/>計算 hash/分塊]
+    IX --> DB[(SQLite<br/>Local / Remote / Synced tree)]
+    RS[Remote Sync<br/>ListChanges + 通知] --> DB
+    DB --> PL[Planner<br/>三方比對]
+    PL --> Q[操作佇列]
+    Q --> EX[Executor<br/>上傳/下載/移動/刪除]
+    EX --> FS
+    EX --> API[(伺服器)]
+    EX --> DB
+```
+
+### 7.2 三棵樹模型（正確性的核心）
+
+客戶端在 SQLite 中維護三棵樹：
+
+| 樹 | 意義 | 來源 |
+|----|------|------|
+| **Local tree** | 本地檔案系統現在的樣子 | Watcher + Indexer |
+| **Remote tree** | 伺服器現在的樣子 | ListChanges |
+| **Synced tree** | 上次兩邊一致時的樣子（共同祖先） | 每次同步成功後更新 |
+
+Planner 對每個 `file_id`（或路徑）做三方比對：
+
+| Local vs Synced | Remote vs Synced | 動作 |
+|-----------------|------------------|------|
+| 相同 | 相同 | 無 |
+| 改變 | 相同 | 上傳 |
+| 相同 | 改變 | 下載 |
+| 改變 | 改變（結果相同） | 只更新 Synced tree |
+| 改變 | 改變（結果不同） | 衝突處理（§6.4） |
+
+沒有 Synced tree 就無法區分「本地新增了檔案」與「遠端刪除了檔案」，這也是很多簡易同步工具會誤刪資料的原因。
+
+**Planner 的其他規則**：
+- 操作依賴排序：建立父資料夾先於子項；刪除子項先於父資料夾；移動先於內容修改。
+- 大量刪除保護：單次同步若要刪除超過 1,000 個檔案或 25% 的檔案，暫停並請使用者確認（防止誤刪或掛載點消失被誤判為全刪）。
+- 同步根目錄消失（例如外接硬碟拔除）時，停止同步而非把所有檔案視為刪除。
+
+### 7.3 檔案監看
+
+- **fsnotify**（Linux inotify / macOS FSEvents / Windows ReadDirectoryChangesW）作為主要事件來源。
+- **定期全掃描**（每 10 分鐘、系統喚醒、inotify 佇列溢位時）作為兜底，比對 size + mtime + inode，有差異才重算 hash。
+- 事件 debounce 500 ms，並等待檔案「穩定」（連續兩次檢查 size/mtime 不變）才上傳，避免上傳寫到一半的檔案。
+- Linux inotify watch 數量上限：啟動時檢查 `max_user_watches`，不足時提示使用者。
+
+### 7.4 平台細節
+
+| 問題 | 處理 |
+|------|------|
+| 大小寫不敏感檔案系統（Windows、macOS 預設） | 伺服器以 `path_lower` 做唯一性；客戶端在大小寫敏感的 Linux 上若遇到只差大小寫的兩個檔案，後者改名為衝突副本 |
+| Unicode 正規化 | 所有路徑統一 **NFC**；macOS 回傳的 NFD 路徑在進入 Indexer 前轉換 |
+| 非法檔名 | Windows 保留字（`CON`、`NUL`…）及 `< > : " \| ? *`：伺服器接受，Windows 客戶端不下載並在 UI 提示 |
+| 路徑長度 | Windows 使用 `\\?\` 長路徑前綴 |
+| Symlink | 不跟隨，不同步（記錄警告） |
+| 檔案被鎖（Windows Office 開啟中） | 下載時目標被鎖則延後重試；上傳以共享讀模式開啟 |
+| 權限 / 擴充屬性 | MVP 只同步可執行位元（Unix） |
+
+### 7.5 忽略規則
+
+- 內建忽略：`.DS_Store`、`Thumbs.db`、`desktop.ini`、`~$*`（Office 暫存）、`*.tmp`、`.sync-tmp/`。
+- 使用者可在任一資料夾放 `.syncignore`（gitignore 語法）。
+- 忽略的檔案不上傳，但 `.syncignore` 本身會同步。
+
+### 7.6 傳輸
+
+- 預設並行 4 個上傳、8 個下載，可調整。
+- 頻寬限速（token bucket），可設定上傳 / 下載上限，或「自動」（偵測到使用者其他流量時降速）。
+- 失敗重試採指數退避（1s → 2s → … 上限 5 分鐘，加隨機抖動）。
+- 傳輸佇列持久化在 SQLite，daemon 重啟後繼續。
+
+### 7.7 選擇性同步
+
+被排除的資料夾仍存在於 Remote tree 中（標記 `excluded`），Planner 對其子項不產生下載動作；若本地出現同名資料夾，改名為衝突副本以避免意外合併。
+
+---
+
+## 8. 分享與權限
+
+### 8.1 Namespace 掛載模型
+
+```
+用戶 A 的 root namespace (ns=10)        用戶 B 的 root namespace (ns=20)
+/                                         /
+├── 文件/                                 ├── 照片/
+└── 專案X/  ──── 掛載點 ────┐             └── 專案X/  ──── 掛載點
+                            ▼                              │
+                   shared namespace (ns=55) ◄──────────────┘
+                   ├── 規格.md
+                   └── 設計稿/
+```
+
+- 分享資料夾時，原資料夾的內容**遷移到新的 shared namespace**，原位置變成掛載點。
+- 每個成員在自己 root 下有一個掛載點（`namespace_members.mount_path`），可各自改名或移動掛載點而不影響他人。
+- 客戶端同步時訂閱多個 namespace（自己的 root + 所有掛載的 shared namespace），各自維護 cursor。
+- 這個模型讓權限檢查簡單（只看 namespace 層級）、journal 天然隔離。
+
+### 8.2 權限
+
+| 角色 | 讀 | 寫 | 邀請 / 移除成員 | 刪除 namespace |
+|------|----|----|------------------|----------------|
+| owner | ✓ | ✓ | ✓ | ✓ |
+| editor | ✓ | ✓ | ✗ | ✗ |
+| viewer | ✓ | ✗ | ✗ | ✗ |
+
+- 每個 Metadata API 呼叫都檢查 `(user_id, ns_id)` 的角色，結果快取在 Redis（TTL 60 秒，成員變動時主動失效）。
+- viewer 客戶端在本地修改了檔案：上傳被拒，客戶端還原為遠端版本並把本地修改另存到 root 下的 `無法同步的變更/` 資料夾。
+- 配額：分享 namespace 的空間計入 owner 的配額。
+- 成員被移除：其客戶端收到 `ns_removed` 通知，刪除本地副本（同樣受大量刪除保護）。
+
+### 8.3 公開連結（MVP 後期）
+
+產生帶隨機 token 的唯讀下載連結，可設定到期時間與密碼；透過 Web 服務以 presigned URL 下載。
+
+---
+
+## 9. 安全
+
+| 面向 | 措施 |
+|------|------|
+| 傳輸 | 全程 TLS 1.3；客戶端可選 certificate pinning |
+| 身分驗證 | 帳密（argon2id）+ 選用 TOTP 二階段驗證；桌面客戶端使用 **OAuth2 Device Authorization Grant**（在瀏覽器中登入並授權裝置） |
+| Token | Access token：JWT，15 分鐘；Refresh token：不透明隨機字串，存 DB，綁定 device_id，可撤銷、使用時輪換 |
+| 裝置管理 | 使用者可在 Web 上查看並撤銷裝置；撤銷後 refresh 失敗，WebSocket 立即斷開 |
+| 物件儲存存取 | 客戶端永遠拿不到儲存憑證，只有 presigned URL（15 分鐘，綁定 hash 與大小） |
+| 防止 hash 偽造 | 上傳後伺服器驗證內容 hash；未驗證的 block 不得被 commit 引用 |
+| 去重下的存取控制 | 下載 block 前檢查請求者有權存取的某個 revision 確實引用該 `(block_owner_id, hash)`（不能只憑 hash 下載） |
+| 靜態加密 | 物件儲存 SSE；PostgreSQL 磁碟加密 |
+| 本地 | refresh token 存 OS keychain（macOS Keychain / Windows Credential Manager / libsecret） |
+| 稽核 | 登入、裝置授權、分享、權限變更、大量刪除寫入稽核日誌 |
+| 濫用防護 | Gateway 依用戶與 IP 限流；上傳配額檢查 |
+
+---
+
+## 10. 可靠性與擴展
+
+### 10.1 擴展策略
+
+| 層 | 方式 |
+|----|------|
+| 應用服務 | 無狀態，Kubernetes HPA 依 CPU / QPS 擴展 |
+| Notification Service | 依連線數擴展（單實例約 5 萬條連線）；客戶端連線經 GKE Gateway 分散（需調長 backend timeout，見 §12.5） |
+| PostgreSQL | 初期單主 + 2 讀副本（`ListChanges`、`ListFolder` 可讀副本，但需處理複製延遲：回應的 `new_cursor` 不超過副本已有的 seq，客戶端下次再拉即可）；正式環境為 Cloud SQL，資料量增長後改用 AlloyDB 或依 `ns_id` 應用層分片（§12.5） |
+| Redis | 單主 + 副本（正式環境為 Memorystore Standard tier）；只用於通知與快取，失效時功能降級而非故障 |
+| 物件儲存 | 正式環境為 GCS，自動擴展；本地為單節點 MinIO（僅供開發） |
+
+### 10.2 失效模式
+
+| 失效 | 影響 | 降級行為 |
+|------|------|----------|
+| Redis 掛掉 | 通知中斷 | 客戶端偵測 WebSocket 無訊號，改為 60 秒輪詢 |
+| Notification Service 實例掛掉 | 部分客戶端斷線 | 客戶端重連其他實例並立即補拉 |
+| PG 主庫掛掉 | 無法寫入 | Cloud SQL regional HA 自動 failover，RTO 目標 < 1 分鐘；期間客戶端重試 |
+| 物件儲存不可用 | 無法上傳 / 下載內容 | metadata 操作（改名、刪除）仍可進行；傳輸排隊重試 |
+| 客戶端當機 | — | SQLite WAL 保證索引一致；暫存檔在重啟時清除；佇列繼續 |
+
+### 10.3 Block 生命週期與 GC
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: 客戶端上傳完成
+    pending --> committed: 首次被 commit 引用 (refcount ≥ 1)
+    pending --> [*]: 24 小時未被引用 → 刪除
+    committed --> gc_candidate: refcount 歸零 (版本過期 / 永久刪除)
+    gc_candidate --> committed: 在等待期內被重新引用
+    gc_candidate --> [*]: 歸零超過 7 天 → GC 刪除物件
+```
+
+- refcount 在 commit 的同一個 transaction 中增加；版本清理 worker 刪除過期 revision 時減少。
+- **延遲 7 天刪除**是為了避開競態：客戶端可能在 `NEED_BLOCKS` 判定「已存在」之後、commit 之前，該 block 剛好被 GC。commit 時伺服器若發現 block 處於 `gc_candidate`，會把它拉回 `committed`；只有 7 天都無人引用才真正刪除。
+- 每週一次全量對帳：比對物件儲存清單與 `blocks` 表，修正漂移。
+
+### 10.4 備份與災難復原
+
+- PostgreSQL：Cloud SQL 自動每日備份 + point-in-time recovery，**RPO 15 分鐘**以內。
+- 物件儲存：GCS 本身跨 zone 冗餘，並開啟 soft delete（7 天）；需要時可改用 dual-region bucket。block 是不可變的（以 hash 命名），天然適合備份。
+- **RTO 4 小時**（整區故障時從備份還原）。
+- 每季進行一次還原演練。
+
+---
+
+## 11. 可觀測性
+
+### 11.1 指標（Prometheus）
+
+| 類別 | 指標 |
+|------|------|
+| 同步健康 | 變更傳播延遲（commit → 其他裝置 ListChanges 拿到）P50/P95/P99；`CONFLICT` 比例 |
+| API | 各 RPC QPS、延遲、錯誤率 |
+| 儲存效率 | 去重率（邏輯位元組 / 實際位元組）、壓縮率、每日新增 block 數 |
+| 傳輸 | 上傳 / 下載吞吐、presigned URL 失敗率、重試次數 |
+| 連線 | WebSocket 在線數、斷線率 |
+| 資料庫 | 複製延遲、慢查詢、每 namespace journal 寫入速率（找熱點） |
+| 客戶端（匿名回報） | 同步卡住的檔案數、錯誤類型分佈、版本分佈 |
+
+### 11.2 Tracing 與日誌
+
+- **OpenTelemetry**：一次 commit 從 gateway → metadata → PG / block service 全鏈路追蹤；客戶端 request 帶 `x-request-id`。
+- 結構化 JSON 日誌（Go `log/slog`），**不記錄檔名與路徑內容**（隱私），只記錄 file_id。
+- 客戶端本地日誌輪替保存 7 天，使用者可一鍵匯出給客服。
+
+### 11.3 告警
+
+- 傳播延遲 P95 > 5 秒持續 5 分鐘
+- API 錯誤率 > 1%
+- PG 複製延遲 > 10 秒
+- Block 對帳發現遺失物件（**最高優先級**：代表資料遺失）
+
+---
+
+## 12. 部署與開發環境
+
+**原則：本地 Docker 和 GCP GKE 用同一份 container image、同一套設定方式（環境變數）。換環境時只換外部依賴與設定值，程式碼不為環境分支。**
+
+### 12.1 環境對照
+
+| 元件 | 本地開發（Docker Compose） | 正式環境（GCP） |
+|------|----------------------------|------------------|
+| 應用服務（api / notify / worker） | Compose service，同一 image 不同子命令 | GKE Deployment（建議 Autopilot、regional cluster） |
+| PostgreSQL | `postgres:16` container | **Cloud SQL for PostgreSQL**（regional HA），經 Cloud SQL Auth Proxy sidecar 連線 |
+| Redis | `redis:7` container | **Memorystore for Redis** |
+| 物件儲存 | **MinIO** container | **Cloud Storage（GCS）** |
+| 入口 / TLS | 直接對 host 開 port，TLS 用 mkcert 或關閉 | **GKE Gateway**（Global external Application LB）+ Google-managed 憑證 + **Cloud Armor** |
+| JWT 驗證、限流 | 應用程式內 gRPC interceptor | 同左（另加 Cloud Armor 依 IP 限流） |
+| Secrets | `.env`（不 commit，提供 `.env.example`） | **Secret Manager**，經 Secret Manager CSI driver 掛入 |
+| 雲端存取憑證 | MinIO access key | **Workload Identity**（無金鑰） |
+| 背景工作 | `worker` service 常駐迴圈 | GKE **CronJob** |
+| DB migrations | 一次性 `migrate` service | 部署流程中先跑 migration **Job** |
+| 可觀測性 | 選用 compose profile：OTel Collector + Jaeger + Prometheus + Grafana | Managed Service for Prometheus、Cloud Trace、Cloud Logging |
+| Image registry | 本地 build | **Artifact Registry** |
+| 基礎設施定義 | `compose.yaml` | **Terraform**（GCP 資源）+ **Kustomize**（k8s manifests） |
+
+原本 §3 的「API Gateway」不綁定特定產品：TLS 與路由交給環境（本地直連 / GKE Gateway），JWT 驗證與限流寫在應用程式內，兩邊行為一致。
+
+### 12.2 可攜性規則（寫程式時必須遵守）
+
+1. **設定只走環境變數**（12-factor），image 內不放環境相關設定。變數一律以 `DBX_` 開頭，見 §12.6。
+2. **物件儲存走 `BlobStore` 介面**，不直接呼叫 SDK：
+
+   ```go
+   type BlobStore interface {
+       PresignPut(ctx context.Context, key string, size int64, sha256 []byte, ttl time.Duration) (string, error)
+       PresignGet(ctx context.Context, key string, ttl time.Duration) (string, error)
+       Stat(ctx context.Context, key string) (BlobInfo, error)
+       Delete(ctx context.Context, key string) error
+       List(ctx context.Context, prefix string, fn func(BlobInfo) error) error
+   }
+   ```
+
+   實作兩個：`s3`（minio-go，本地 MinIO 用）與 `gcs`（`cloud.google.com/go/storage`，V4 signed URL），以 `DBX_BLOB_BACKEND` 切換。
+   不採用 GCS 的 S3 相容模式，因為它需要 HMAC 金鑰，與 Workload Identity 無金鑰的做法衝突。
+   **注意**：在 Workload Identity 下簽 GCS URL 要透過 IAM `signBlob`，服務帳號需要對自己有 `roles/iam.serviceAccountTokenCreator`。
+3. **presigned URL 的 host 要讓客戶端連得到**：本地服務在容器內用 `minio:9000` 存取 MinIO，但簽給 host 上客戶端的 URL 必須是 `localhost:9000`（簽章包含 host，簽完不能改）。因此 s3 實作分成「內部 endpoint」與「公開 endpoint」兩個設定，用公開 endpoint 建立的 client 簽 URL。
+4. **單一 binary、多角色**：`server api`、`server notify`、`server worker gc`、`server worker versions`、`server migrate up`。所有環境用同一個 image。
+5. **健康檢查與優雅關閉**：
+   - `/healthz`（liveness，只檢查行程本身）、`/readyz`（readiness，檢查 DB / Redis 連得到）。
+   - 收到 SIGTERM 後先標記 not ready，再停止接新請求、等進行中的請求完成。
+   - notify 服務關閉前送 `{"type":"reconnect"}` 給所有客戶端，客戶端隨機延遲 0–10 秒後重連，避免同時湧入；`terminationGracePeriodSeconds: 60`。
+6. **Pod 無本地狀態**：不依賴本地磁碟，隨時可被重新排程。
+7. **日誌輸出 stdout JSON**（`log/slog`），等級欄位用 `severity`，Cloud Logging 可直接解析；本地可設 `DBX_LOG_FORMAT=text`。
+8. **Tracing 用 OTLP 匯出**，endpoint 由環境變數指定：本地送到 Jaeger，GCP 送到 OTel Collector 再轉 Cloud Trace。
+9. **只用 Cloud SQL 支援的 PostgreSQL 功能**，不依賴 Cloud SQL 不提供的 extension。
+
+### 12.3 本地開發環境
+
+`deploy/compose.yaml` 大致結構：
+
+```yaml
+services:
+  postgres:
+    image: postgres:16
+    environment: { POSTGRES_USER: dbx, POSTGRES_PASSWORD: dbx, POSTGRES_DB: dbx }
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "dbx"], interval: 2s }
+  redis:
+    image: redis:7
+    ports: ["6379:6379"]
+  minio:
+    image: minio/minio
+    command: server /data --console-address :9001
+    ports: ["9000:9000", "9001:9001"]
+    volumes: [miniodata:/data]
+  minio-init:            # 建立 bucket 後結束
+    image: minio/mc
+    depends_on: [minio]
+  migrate:               # 跑完 migration 後結束
+    build: { context: .., dockerfile: Dockerfile }
+    command: ["migrate", "up"]
+    depends_on: { postgres: { condition: service_healthy } }
+  api:
+    build: { context: .., dockerfile: Dockerfile }
+    command: ["api"]
+    env_file: ../.env
+    ports: ["8443:8443", "8080:8080"]      # gRPC、HTTP（REST / healthz）
+    depends_on: { migrate: { condition: service_completed_successfully } }
+    profiles: ["app"]
+  notify:
+    build: { context: .., dockerfile: Dockerfile }
+    command: ["notify"]
+    ports: ["8081:8081"]
+    profiles: ["app"]
+  worker:
+    build: { context: .., dockerfile: Dockerfile }
+    command: ["worker", "all"]
+    profiles: ["app"]
+  # profile "obs"：otel-collector、jaeger、prometheus、grafana
+volumes: { pgdata: {}, miniodata: {} }
+```
+
+**兩種開發模式**：
+
+| 模式 | 指令（規劃） | 用途 |
+|------|--------------|------|
+| 只起依賴，服務在 host 執行 | `make deps` + `go run ./cmd/server api` | 日常開發，改完程式立即重跑、方便除錯 |
+| 全部在容器內 | `make up`（`--profile app`） | 驗證 image 與整體行為、跑 e2e 測試 |
+
+**客戶端在 host 上原生執行，不放進容器**，因為它要監看真實的檔案系統事件。模擬多裝置時，用不同的設定目錄與同步資料夾啟動多個 instance：
+
+```sh
+go run ./cmd/client --config-dir .dev/clientA --sync-root ~/sync-test/A
+go run ./cmd/client --config-dir .dev/clientB --sync-root ~/sync-test/B
+```
+
+**WSL 注意事項**：repo 放在 WSL 的 Linux 檔案系統（`~/project/dropboxlike`），不要放在 `/mnt/c`。
+- inotify 收不到 Windows 端對 `/mnt/c` 的修改，而且 `/mnt/c` 的 I/O 很慢。**同步測試資料夾要放在 WSL 的 Linux 檔案系統**（如 `~/sync-test/`）。
+- 要測 Windows 行為（檔案鎖、大小寫、保留檔名），在 Windows 上直接執行 `client.exe`，連到 WSL 中的服務（`localhost` 可互通）。
+- 在 Windows 端可用 `\\wsl.localhost\Ubuntu-24.04\home\wei\project\dropboxlike` 存取，或用 VS Code 的 WSL 擴充套件開啟。
+
+**e2e 測試**沿用同一份 compose：CI 中 `docker compose --profile app up -d`，再由測試程式啟動多個客戶端執行情境。
+
+### 12.4 Container image
+
+- Multi-stage `Dockerfile`：建置階段使用與 `go.mod` 相同版本的 `golang` image，`CGO_ENABLED=0`；執行階段使用 `gcr.io/distroless/static:nonroot`。
+- 一個 image 對應所有伺服器角色，以 git commit SHA 為 tag，不使用 `latest`。
+- 以非 root 執行，root filesystem 設為唯讀。
+- 客戶端不打包成 container，另以 GoReleaser 產出各平台執行檔。
+
+### 12.5 GKE 部署架構
+
+```mermaid
+flowchart LR
+    C[桌面客戶端 / 瀏覽器] -->|HTTPS / gRPC / WSS| LB[Cloud Load Balancing<br/>GKE Gateway + Cloud Armor]
+    C -->|signed URL 直傳| GCS[(Cloud Storage<br/>blocks bucket)]
+
+    subgraph GKE["GKE（regional, Autopilot）"]
+        API[api Deployment<br/>+ Cloud SQL Proxy sidecar]
+        NT[notify Deployment]
+        CJ[worker CronJobs<br/>GC / 版本清理 / 對帳]
+        MJ[migrate Job]
+    end
+
+    LB --> API
+    LB --> NT
+    API --> SQL[(Cloud SQL<br/>PostgreSQL HA)]
+    API --> MR[(Memorystore<br/>Redis)]
+    NT --> MR
+    API -->|簽 URL / Stat| GCS
+    CJ --> SQL
+    CJ --> GCS
+    MJ --> SQL
+```
+
+重點設定：
+
+- **路由**：Gateway API。`api.<domain>` 走 `GRPCRoute`，`notify.<domain>` 走 WebSocket，`www.<domain>` 走 Web 前端。
+- **gRPC**：負載平衡器到後端要使用 HTTP/2（Service 設 `appProtocol: kubernetes.io/h2c`）。
+- **WebSocket**：負載平衡器預設 backend timeout 是 30 秒，會切斷長連線。必須用 `GCPBackendPolicy` 把 `timeoutSec` 設為 3600；客戶端仍每 30 秒送 ping。
+- **擴展**：api 依 CPU 做 HPA；notify 先依 CPU / 記憶體，之後改用 Managed Prometheus 的「在線連線數」自訂指標。
+- **高可用**：每個 Deployment 設 PodDisruptionBudget 與跨 zone topology spread。
+- **Cloud SQL 連線**：private IP + Cloud SQL Auth Proxy 以 native sidecar 執行，應用程式仍連 `127.0.0.1:5432`，與本地設定方式相同。每個 pod 的 pgx 連線池設上限，總連線數逼近 Cloud SQL 上限時再加 PgBouncer。
+- **GCS bucket**：uniform bucket-level access；開啟 soft delete（保留 7 天）作為誤刪保護；不設定 lifecycle 自動刪除，block 的刪除只由 GC 負責。需要時可用 CMEK 加密。
+- **環境隔離**：staging 與 prod 分別使用不同的 GCP project。
+- **CI/CD**：GitHub Actions 透過 Workload Identity Federation 登入 GCP（不存服務帳號金鑰）→ build 並 push 到 Artifact Registry → 執行 migrate Job → `kubectl apply -k deploy/k8s/overlays/<env>`（之後可改用 Cloud Deploy 或 Argo CD）。
+- **為什麼用 Kustomize 不用 Helm**：只有一個應用程式、不需要對外發佈 chart，Kustomize 的 base + overlay 足夠，也比較好讀。
+- **上 GKE 前的驗證（選用）**：`deploy/k8s/overlays/local` 搭配 kind，在本地叢集以 MinIO / Postgres container 套用同一套 manifests，先抓 manifest 錯誤。
+
+**選用 GCP 代管服務對其他章節的影響**（已反映在對應章節）：
+- §10.2 的 PG failover 由 Cloud SQL regional HA 負責，不需自建 Patroni。
+- §10.4 的備份使用 Cloud SQL 自動備份 + point-in-time recovery，不需自建 pgBackRest；GCS 物件本身已跨 zone 冗餘。
+- Cloud SQL 不支援 Citus（§5.3）。資料庫擴展路徑為：Cloud SQL 垂直擴充 + 讀副本 → 單一實例不夠時，改用 AlloyDB，或在應用層依 `ns_id` 分片到多個 Cloud SQL 實例（以 `ns_id → shard` 對照表路由）。
+
+### 12.6 設定變數
+
+| 變數 | 本地 | GKE |
+|------|------|-----|
+| `DBX_DATABASE_URL` | `postgres://dbx:dbx@postgres:5432/dbx` | `postgres://dbx@127.0.0.1:5432/dbx`（經 Auth Proxy，IAM 驗證） |
+| `DBX_REDIS_URL` | `redis://redis:6379` | Memorystore 位址（開啟 TLS 與 AUTH） |
+| `DBX_BLOB_BACKEND` | `s3` | `gcs` |
+| `DBX_BLOB_BUCKET` | `dbx-blocks` | `dbx-<env>-blocks` |
+| `DBX_BLOB_ENDPOINT` | `http://minio:9000` | （不需要） |
+| `DBX_BLOB_PUBLIC_ENDPOINT` | `http://localhost:9000` | （不需要） |
+| `DBX_BLOB_ACCESS_KEY` / `DBX_BLOB_SECRET_KEY` | `.env` | （不需要，使用 Workload Identity） |
+| `DBX_JWT_SIGNING_KEY` | `.env` | Secret Manager |
+| `DBX_OTEL_ENDPOINT` | `otel-collector:4317`（obs profile） | 叢集內 OTel Collector |
+| `DBX_LOG_FORMAT` | `text` | `json` |
+
+---
+
+## 13. 專案結構與里程碑
+
+### 13.1 Repo 結構（Go monorepo）
+
+```
+dropboxlike/
+├── cmd/
+│   ├── server/            # 所有服務的進入點（以子命令啟動不同角色）
+│   ├── client/            # 桌面 daemon
+│   └── admin/             # 營運 CLI（對帳、修復、查詢）
+├── internal/
+│   ├── chunker/           # FastCDC 實作
+│   ├── hashing/
+│   ├── syncengine/        # Planner、三棵樹比對、操作佇列
+│   ├── watcher/           # fsnotify 封裝 + 定期掃描
+│   ├── localdb/           # 客戶端 SQLite 存取
+│   ├── metadata/          # Metadata Service
+│   ├── blockstore/        # Block Service + S3 抽象
+│   ├── notify/            # Notification Service
+│   ├── auth/
+│   └── worker/            # GC、版本清理
+├── proto/                 # protobuf 定義
+├── migrations/            # SQL migrations（goose 或 golang-migrate）
+├── web/                   # Web 前端
+├── deploy/
+│   ├── compose.yaml       # 本地開發（§12.3）
+│   ├── k8s/
+│   │   ├── base/          # Deployment、Service、CronJob、Job 等共用 manifests
+│   │   └── overlays/      # local（kind）、staging、prod
+│   └── terraform/         # GCP 資源：VPC、GKE、Cloud SQL、Memorystore、GCS、IAM、Artifact Registry
+├── Dockerfile             # 伺服器 image（所有角色共用）
+├── Makefile               # deps / up / down / test / migrate 等
+├── .env.example           # 本地設定範本（.env 不 commit）
+├── test/
+│   └── e2e/               # 多客戶端同步情境測試
+└── docs/
+    └── design.md
+```
+
+主要依賴：`grpc-go`、`pgx`、`go-redis`、`minio-go`（本地 MinIO）、`cloud.google.com/go/storage`（GCS）、`fsnotify`、`modernc.org/sqlite`（純 Go，免 CGO 方便跨平台編譯）、`klauspost/compress/zstd`。
+
+### 13.2 里程碑
+
+| 里程碑 | 範圍 | 完成標準 |
+|--------|------|----------|
+| **M0：開發環境** | `compose.yaml`、`Dockerfile`、Makefile、`.env.example`、`BlobStore` 介面（s3 實作）、migration 框架、CI 跑測試 | `make up` 一個指令起整套環境；`/readyz` 回 200 |
+| **M1：單裝置上傳下載** | chunker、Block Service、Metadata 基本 CRUD、客戶端上傳整個資料夾 | 在 compose 環境上傳 10 GB 資料夾後，在另一個客戶端 `ListFolder` + 下載，內容 hash 完全一致 |
+| **M2：多裝置同步** | Journal、ListChanges、Notification、Watcher、三棵樹 Planner | 兩台裝置互相新增 / 修改 / 刪除 / 改名，P95 < 2 秒收斂 |
+| **M3：衝突與版本** | parent_rev 檢查、衝突副本、版本歷史、回收站、大量刪除保護 | e2e 測試覆蓋 §6.4 所有衝突情境，零資料遺失 |
+| **M4：分享資料夾** | shared namespace、掛載、權限、多 namespace 訂閱 | 3 個用戶在共享資料夾協作，權限正確 |
+| **M5：Web 與營運** | Web 介面、裝置管理、GC worker、監控告警、admin CLI | 可上線的 beta 版 |
+| **M6：上 GCP** | `gcs` BlobStore 實作、Terraform、Kustomize overlays、CI/CD、Cloud SQL / Memorystore 接線 | staging 環境在 GKE 上通過同一套 e2e 測試 |
+
+### 13.3 測試策略
+
+- **單元測試**：chunker（邊界穩定性）、Planner（以表格驅動測試窮舉三方比對組合）。
+- **性質測試（property-based）**：隨機產生多台客戶端的操作序列（含離線、亂序、斷線），驗證最終所有裝置收斂且無內容遺失。這是同步系統最重要的測試。
+- **故障注入**：在 e2e 環境中隨機殺掉服務、切斷網路、讓 Redis 失效。
+- **跨平台 CI**：Linux / macOS / Windows 三個平台執行客戶端測試。
+
+---
+
+## 14. 風險與待決問題
+
+| # | 風險 / 問題 | 影響 | 目前方案 / 待決 |
+|---|-------------|------|-----------------|
+| R1 | **大量小檔案效能**（如 `node_modules`，數十萬個 < 10 KB 的檔案） | 每個檔案一次 commit RPC，延遲累積 | 提供 `CommitBatch` RPC，一次提交最多 1,000 個檔案；小 block 上傳合併為單一請求 |
+| R2 | **全域去重的隱私側通道** | 攻擊者可藉由「是否需要上傳」推測某檔案是否已存在於系統 | 已決定：**每用戶去重**（§4.2），儲存成本上升約 +20% |
+| R3 | **熱門分享 namespace 寫入序列化** | 大型團隊資料夾的 journal seq 行鎖成為瓶頸 | 中型規模下預估單 namespace < 50 寫入/秒，可接受；必要時改為批次分配 seq 區段 |
+| R4 | **時鐘偏差** | 依賴 mtime 判斷先後會出錯 | 版本先後只看伺服器 journal seq；mtime 僅用於本地變更偵測與顯示 |
+| R5 | **Windows 檔案鎖與防毒軟體** | 下載寫入失敗、rename 失敗 | 重試 + 延後佇列；UI 顯示「等待檔案解除鎖定」 |
+| R6 | **Journal 壓實與長期離線裝置** | 離線數月的裝置 cursor 過舊 | 回傳 `reset=true` 觸發 full resync；full resync 以三棵樹比對，不會誤刪本地修改 |
+| R7 | **超大資料夾移動** | 單一 transaction 過大、鎖住過久 | 超過閾值改為非同步任務 |
+| R8 | **客戶端 bug 造成大規模誤刪** | 資料遺失 | 大量刪除保護 + 回收站 30 天 + 伺服器端偵測異常刪除速率並暫停該裝置 |
+
+### 待決問題
+
+目前無待決問題。已決定事項：
+
+- 去重範圍：**每用戶去重**（見 §4.2、R2）。
+- 智慧同步 / 隨選下載：**不做**（見 §1.2）。
+- Delta 同步粒度：**維持以 block（FastCDC，平均 4 MB）為單位**，不做更細的 rsync 式 delta。

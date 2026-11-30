@@ -1,0 +1,91 @@
+# CLAUDE.md
+
+本檔提供 Claude Code 在此 repo 工作時的指引。
+
+## 專案現況
+
+Dropbox-like 多裝置文件同步系統（中型規模：數千～數萬用戶）。**目前只有設計文檔，尚無程式碼。**
+完整設計見 `docs/design.md`，實作前先讀相關章節；設計若需變更，先更新文檔再改程式。
+
+- 溝通與文檔使用繁體中文；程式碼、識別字、commit message 使用英文。
+
+## 技術棧
+
+- Go（伺服器與桌面客戶端，同一個 monorepo）
+- PostgreSQL（metadata，以 `ns_id` hash 分區）、Redis（通知 Pub/Sub + 快取）、物件儲存（本地 MinIO / 正式 GCS）
+- gRPC（客戶端 ↔ 伺服器）、REST/JSON（Web，經 grpc-gateway）、WebSocket（變更通知）
+- 主要套件：`grpc-go`、`pgx`、`go-redis`、`minio-go`、`fsnotify`、`modernc.org/sqlite`（純 Go，不用 CGO）、`klauspost/compress/zstd`、`log/slog`
+
+## 執行環境
+
+本地用 Docker Compose 開發，將來部署到 GCP GKE。詳見 `docs/design.md` §12。
+
+| | 本地（`deploy/compose.yaml`） | GCP |
+|-|-------------------------------|-----|
+| DB | postgres:16 | Cloud SQL（經 Auth Proxy sidecar） |
+| Redis | redis:7 | Memorystore |
+| 物件儲存 | MinIO | GCS |
+| 入口 | 直接開 port | GKE Gateway + Cloud Armor |
+| 憑證 / secrets | `.env`（不 commit） | Workload Identity、Secret Manager |
+| 部署定義 | compose | Terraform + Kustomize（`deploy/k8s/overlays/{local,staging,prod}`） |
+
+**可攜性規則**（新增程式時必須遵守，否則會卡住上 GKE）：
+- 設定只從 `DBX_*` 環境變數讀取；不寫死 host、bucket、憑證；新增變數時同步更新 `.env.example` 與 design.md §12.6。
+- 物件儲存一律透過 `BlobStore` 介面（實作：`s3` 給 MinIO、`gcs` 給 GCS），業務程式不直接 import minio-go 或 GCS SDK。
+- presigned URL 要用「公開 endpoint」簽（本地是 `localhost:9000`，不是容器內的 `minio:9000`）。
+- 伺服器是單一 binary 多角色（`server api|notify|worker|migrate`），所有環境共用同一個 image。
+- 每個服務提供 `/healthz`、`/readyz`，並處理 SIGTERM 優雅關閉。
+- Pod 無本地狀態；日誌輸出到 stdout，JSON 格式時等級欄位用 `severity`；tracing 走 OTLP。
+- 只用 Cloud SQL 支援的 PostgreSQL 功能；JWT 驗證和限流寫在應用程式內，不依賴特定 gateway。
+- 桌面客戶端在 host 原生執行，不放進容器（需要真實檔案系統事件）。
+
+**WSL 注意**：repo 在 WSL 的 Linux 檔案系統（`~/project/dropboxlike`）。同步測試資料夾也要放在 Linux 檔案系統（如 `~/sync-test/`），不要放在 `/mnt/c`，因為 inotify 收不到 Windows 端對 `/mnt/c` 的修改。
+
+## 規劃中的目錄結構
+
+```
+cmd/{server,client,admin}   進入點；server 以子命令啟動不同服務
+internal/chunker            FastCDC（min 1MB / avg 4MB / max 16MB）
+internal/syncengine         Planner、三棵樹比對、操作佇列
+internal/watcher            fsnotify + 定期全掃描
+internal/localdb            客戶端 SQLite
+internal/{metadata,blockstore,notify,auth,worker}
+proto/                      protobuf 定義
+migrations/                 SQL migrations
+test/e2e/                   多客戶端同步情境測試
+deploy/compose.yaml         本地開發環境
+deploy/k8s/{base,overlays}  Kustomize manifests
+deploy/terraform/           GCP 資源
+Dockerfile                  伺服器 image（distroless、非 root）
+```
+
+## 常用指令
+
+尚未建立（屬於里程碑 M0）。規劃中的指令：`make deps`（只起 DB / Redis / MinIO，服務用 `go run` 在 host 執行）、`make up`（全部在容器內執行）、`make down`、`make test`、`make migrate`。實際建立後請更新這一節。
+
+## 不可違反的設計原則
+
+改動同步相關程式時，以下規則優先於一切：
+
+1. **永不悄悄遺失資料**：衝突時保留雙方（產生衝突副本）；修改 vs 刪除 → 修改勝出。
+2. **Journal 是同步的唯一依據**：通知只是提示，不帶資料；客戶端一律以 `ListChanges(cursor)` 取得變更，操作必須冪等。
+3. **先上傳 block，後 commit metadata**：commit 成功的版本，其所有 block 必定已存在。
+4. **樂觀並行控制**：`CommitFile` / `MoveFile` 必須帶 `parent_rev`，不符時回 `CONFLICT`。
+5. **版本先後只看伺服器 journal seq**，不用 mtime 判斷先後（mtime 只用於本地變更偵測）。
+6. **客戶端以三棵樹（Local / Remote / Synced）做三方比對**，不可只比兩邊。
+7. 下載寫入暫存檔後**原子 rename**；寫入前確認本地檔案未被修改。
+8. 大量刪除保護（> 1,000 個或 > 25%）與同步根目錄消失時停止同步，不可移除。
+9. 路徑一律 **NFC 正規化**；唯一性以 `path_lower` 檢查。
+10. 日誌**不記錄檔名或路徑**，只記 `file_id`；客戶端永遠拿不到儲存憑證，只用 presigned URL。
+
+## 測試要求
+
+- Planner 以表格驅動測試窮舉三方比對組合。
+- 同步邏輯需有 property-based 測試：隨機多客戶端操作序列（含離線、斷線、亂序），驗證最終收斂且無內容遺失。
+- 客戶端程式碼需在 Linux / macOS / Windows 三平台通過。
+
+## 已決定事項
+
+- **去重範圍：每用戶**。`blocks` 主鍵為 `(user_id, hash)`，`file_revisions.block_owner_id` 指出 blocklist 屬於哪個用戶；查詢缺少的 block、下載權限檢查都要帶 user_id，不可只憑 hash（見 design.md §4.2）。
+- **不做智慧同步 / 隨選下載**（placeholder 檔案）。
+- **Delta 粒度維持 block 層級**（FastCDC 平均 4 MB），不做 rsync 式 delta。
