@@ -34,6 +34,8 @@ type Service struct {
 	DB     *pgxpool.Pool
 	Blocks *blockstore.Service
 	Log    *slog.Logger
+	// Notify is told about committed writes; nil disables notifications.
+	Notify Notifier
 }
 
 func cleanPath(p string, allowRoot bool) (string, error) {
@@ -188,6 +190,7 @@ func (s *Service) CommitFile(ctx context.Context, req *dbxv1.CommitFileRequest) 
 
 	// Phase 2: write the revision.
 	var resp *dbxv1.CommitFileResponse
+	var written int64
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		owner, err := lockNamespace(ctx, tx, nsID)
 		if err != nil {
@@ -259,6 +262,7 @@ func (s *Service) CommitFile(ctx context.Context, req *dbxv1.CommitFileRequest) 
 			return err
 		}
 		resp = &dbxv1.CommitFileResponse{Status: dbxv1.CommitFileResponse_OK, Rev: seq, FileId: id.String()}
+		written = seq
 		s.Log.InfoContext(ctx, "file committed", "ns_id", nsID, "file_id", id, "rev", seq, "op", op, "blocks", len(refs))
 		return nil
 	})
@@ -269,7 +273,7 @@ func (s *Service) CommitFile(ctx context.Context, req *dbxv1.CommitFileRequest) 
 	if err != nil {
 		return nil, err
 	}
-	// TODO(M2): publish the new seq on Redis for the notify service.
+	s.notify(ctx, nsID, written)
 	return resp, nil
 }
 
@@ -346,6 +350,9 @@ func (s *Service) CreateFolder(ctx context.Context, req *dbxv1.CreateFolderReque
 	})
 	if err != nil {
 		return nil, err
+	}
+	if resp.Created {
+		s.notify(ctx, nsID, resp.Rev)
 	}
 	return resp, nil
 }
@@ -448,6 +455,7 @@ func (s *Service) MoveFile(ctx context.Context, req *dbxv1.MoveFileRequest) (*db
 	}
 
 	var resp *dbxv1.MoveFileResponse
+	var lastSeq int64
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		if _, err := lockNamespace(ctx, tx, nsID); err != nil {
 			return err
@@ -493,6 +501,7 @@ func (s *Service) MoveFile(ctx context.Context, req *dbxv1.MoveFileRequest) (*db
 		if err != nil {
 			return err
 		}
+		var moved int
 		if !f.IsDir {
 			// Keep latest_rev pointing at a revision: copy the content
 			// under the new rev, so parent_rev also guards moves.
@@ -509,13 +518,14 @@ func (s *Service) MoveFile(ctx context.Context, req *dbxv1.MoveFileRequest) (*db
 		if err := appendJournal(ctx, tx, nsID, seq, journalEntry{FileID: f.FileID, Op: "move", Path: newPath, OldPath: &old, Rev: &seq}); err != nil {
 			return err
 		}
-		moved := 1
+		moved, lastSeq = 1, seq
 		if f.IsDir {
-			n, err := moveDescendants(ctx, tx, nsID, f, newPath)
+			n, last, err := moveDescendants(ctx, tx, nsID, f, newPath)
 			if err != nil {
 				return err
 			}
 			moved += n
+			lastSeq = max(lastSeq, last)
 		}
 		resp = &dbxv1.MoveFileResponse{Rev: seq}
 		s.Log.InfoContext(ctx, "file moved", "ns_id", nsID, "file_id", f.FileID, "rev", seq, "entries", moved)
@@ -524,6 +534,7 @@ func (s *Service) MoveFile(ctx context.Context, req *dbxv1.MoveFileRequest) (*db
 	if err != nil {
 		return nil, err
 	}
+	s.notify(ctx, nsID, lastSeq)
 	return resp, nil
 }
 
@@ -548,7 +559,7 @@ func copyRevision(ctx context.Context, tx pgx.Tx, nsID int64, fileID uuid.UUID, 
 // moveDescendants rewrites the paths under a moved folder; each gets its own
 // journal entry (design.md §6.5) and keeps its rev.
 // TODO: folders with more than 100k entries become an async job (§6.5, R7).
-func moveDescendants(ctx context.Context, tx pgx.Tx, nsID int64, dir *fileRow, newDir string) (int, error) {
+func moveDescendants(ctx context.Context, tx pgx.Tx, nsID int64, dir *fileRow, newDir string) (n int, lastSeq int64, err error) {
 	lo, hi := dbxpath.SubtreeRange(dir.PathLower)
 	rows, err := tx.Query(ctx, `
 		SELECT file_id, path, coalesce(latest_rev, 0) FROM files
@@ -556,7 +567,7 @@ func moveDescendants(ctx context.Context, tx pgx.Tx, nsID int64, dir *fileRow, n
 		  AND path_lower COLLATE "C" >= $2 AND path_lower COLLATE "C" < $3
 		ORDER BY path_lower COLLATE "C"`, nsID, lo, hi)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	type child struct {
 		id   uuid.UUID
@@ -568,27 +579,28 @@ func moveDescendants(ctx context.Context, tx pgx.Tx, nsID int64, dir *fileRow, n
 		return c, r.Scan(&c.id, &c.path, &c.rev)
 	})
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	for _, c := range children {
 		if !dbxpath.IsWithin(c.path, dir.Path) {
-			return 0, status.Error(codes.Internal, "subtree path prefix mismatch")
+			return 0, 0, status.Error(codes.Internal, "subtree path prefix mismatch")
 		}
 		np := newDir + c.path[len(dir.Path):]
 		seq, err := nextSeq(ctx, tx, nsID)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE files SET path = $3, path_lower = $4 WHERE ns_id = $1 AND file_id = $2`,
 			nsID, c.id, np, dbxpath.Lower(np)); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
+		lastSeq = seq
 		old, rev := c.path, c.rev
 		if err := appendJournal(ctx, tx, nsID, seq, journalEntry{FileID: c.id, Op: "move", Path: np, OldPath: &old, Rev: &rev}); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 	}
-	return len(children), nil
+	return len(children), lastSeq, nil
 }
 
 // ---------------------------------------------------------------- DeleteFile
@@ -684,5 +696,6 @@ func (s *Service) DeleteFile(ctx context.Context, req *dbxv1.DeleteFileRequest) 
 	if err != nil {
 		return nil, err
 	}
+	s.notify(ctx, nsID, resp.Seq)
 	return resp, nil
 }

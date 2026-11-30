@@ -57,8 +57,9 @@ type Uploader struct {
 
 const maxCommitRounds = 50
 
-// errQuota stops the whole upload.
-var errQuota = errors.New("quota exceeded")
+// ErrQuota means the namespace owner is out of quota; it stops a whole
+// tree upload.
+var ErrQuota = errors.New("quota exceeded")
 
 // UploadTree uploads localRoot into remoteRoot, creating folders as needed.
 // Files identical on the server are skipped; changed ones become new
@@ -139,7 +140,7 @@ func (u *Uploader) UploadTree(ctx context.Context, localRoot, remoteRoot string)
 		}
 		g.Go(func() error {
 			err := u.uploadFile(gctx, e, join(e.rel), remote[dbxpath.Lower(join(e.rel))], slots)
-			if errors.Is(err, errQuota) || ctx.Err() != nil {
+			if errors.Is(err, ErrQuota) || ctx.Err() != nil {
 				return err
 			}
 			if err != nil {
@@ -190,24 +191,55 @@ func (u *Uploader) uploadFile(ctx context.Context, e localEntry, remotePath stri
 		return nil
 	}
 
+	var fileID string
+	var parentRev int64
+	if existing != nil {
+		fileID, parentRev = existing.GetFileId(), existing.GetRev()
+	}
+	resp, err := u.commit(ctx, Hashed{Abs: e.abs, Info: e.info, Blocks: blocks}, remotePath, fileID, parentRev, slots)
+	if err != nil {
+		return err
+	}
+	if resp.GetStatus() == dbxv1.CommitFileResponse_CONFLICT {
+		// The one-shot CLI keeps the local file and reports the conflict.
+		return fmt.Errorf("conflict with the server version (rev %d), not uploaded", resp.GetLatestRev())
+	}
+	return nil
+}
+
+// Commit uploads one hashed file as remotePath: a new file when fileID is
+// empty, otherwise a new revision of fileID based on parentRev. It returns
+// the OK or CONFLICT response; QUOTA_EXCEEDED is ErrQuota, and a file that
+// changed since it was hashed is ErrFileChanged.
+func (u *Uploader) Commit(ctx context.Context, h Hashed, remotePath, fileID string, parentRev int64) (*dbxv1.CommitFileResponse, error) {
+	if u.Stats == nil {
+		u.Stats = &Stats{}
+	}
+	par := u.Parallel
+	if par <= 0 {
+		par = DefaultUploadParallel
+	}
+	return u.commit(ctx, h, remotePath, fileID, parentRev, make(chan struct{}, par))
+}
+
+func (u *Uploader) commit(ctx context.Context, h Hashed, remotePath, fileID string, parentRev int64, slots chan struct{}) (*dbxv1.CommitFileResponse, error) {
 	req := &dbxv1.CommitFileRequest{
 		NsId:              u.NS,
 		Path:              remotePath,
-		Size:              e.info.Size(),
-		ClientMtimeUnixMs: e.info.ModTime().UnixMilli(),
+		FileId:            fileID,
+		ParentRev:         parentRev,
+		Size:              h.Info.Size(),
+		ClientMtimeUnixMs: h.Info.ModTime().UnixMilli(),
 	}
-	if existing != nil {
-		req.FileId, req.ParentRev = existing.GetFileId(), existing.GetRev()
-	}
-	byHash := make(map[[32]byte]chunker.Block, len(blocks))
-	for _, b := range blocks {
+	byHash := make(map[[32]byte]chunker.Block, len(h.Blocks))
+	for _, b := range h.Blocks {
 		req.Blocks = append(req.Blocks, &dbxv1.BlockRef{Hash: b.Hash[:], Size: b.Size})
 		byHash[b.Hash] = b
 	}
 
-	f, err := os.Open(e.abs)
+	f, err := os.Open(h.Abs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer f.Close()
 
@@ -215,39 +247,38 @@ func (u *Uploader) uploadFile(ctx context.Context, e localEntry, remotePath stri
 	for round := 0; round < maxCommitRounds; round++ {
 		// Do not commit content that changed after it was hashed.
 		if info, err := f.Stat(); err != nil {
-			return err
-		} else if !sameStat(info, e.info) {
-			return ErrFileChanged
+			return nil, err
+		} else if !sameStat(info, h.Info) {
+			return nil, ErrFileChanged
 		}
 		resp, err := u.Meta.CommitFile(ctx, req)
 		if status.Code(err) == codes.Aborted {
 			continue
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		switch resp.GetStatus() {
 		case dbxv1.CommitFileResponse_OK:
 			u.Stats.Files.Add(1)
 			u.Stats.DedupBlocks.Add(int64(len(byHash) - uploaded))
-			return nil
+			return resp, nil
 		case dbxv1.CommitFileResponse_CONFLICT:
-			// Conflict copies come with M3; nothing is lost, the local file stays.
-			return fmt.Errorf("conflict with the server version (rev %d), not uploaded", resp.GetLatestRev())
+			return resp, nil
 		case dbxv1.CommitFileResponse_QUOTA_EXCEEDED:
-			return errQuota
+			return nil, ErrQuota
 		case dbxv1.CommitFileResponse_NEED_BLOCKS:
 			n, err := u.uploadBlocks(ctx, f, byHash, resp.GetNeed(), slots)
 			uploaded += n
 			if err != nil && !errors.Is(err, errExpired) {
-				return err
+				return nil, err
 			}
 			// Commit again: either done, or the next batch of URLs.
 		default:
-			return fmt.Errorf("unexpected commit status %v", resp.GetStatus())
+			return nil, fmt.Errorf("unexpected commit status %v", resp.GetStatus())
 		}
 	}
-	return errors.New("gave up after too many commit rounds")
+	return nil, errors.New("gave up after too many commit rounds")
 }
 
 // uploadBlocks uploads the requested blocks, re-reading each from the file

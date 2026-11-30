@@ -29,6 +29,8 @@ import (
 	"dropboxlike/internal/database"
 	"dropboxlike/internal/lifecycle"
 	"dropboxlike/internal/logging"
+	"dropboxlike/internal/notify"
+	"dropboxlike/internal/notify/wire"
 	"dropboxlike/internal/rpcserver"
 )
 
@@ -142,6 +144,7 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg *config.Config) error {
 
 	grpcSrv := rpcserver.NewAPI(rpcserver.API{
 		Log: log, DB: pool, Blobs: blobs, Signer: signer, DefaultQuota: cfg.DefaultQuotaBytes,
+		Notify: &notify.Publisher{Redis: rdb, Log: log},
 	})
 	ln, err := net.Listen("tcp", cfg.GRPCAddr)
 	if err != nil {
@@ -154,10 +157,21 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg *config.Config) error {
 	return s.Run(ctx)
 }
 
+// runNotify serves the change-notification WebSocket (design.md §6.1). It
+// needs the database to check namespace access and read the latest seq.
 func runNotify(ctx context.Context, log *slog.Logger, cfg *config.Config) error {
-	if err := cfg.RequireRedis(); err != nil {
+	if err := errors.Join(cfg.RequireDatabase(), cfg.RequireRedis(), cfg.RequireJWT()); err != nil {
 		return err
 	}
+	signer, err := auth.NewSigner(cfg.JWTSigningKey)
+	if err != nil {
+		return err
+	}
+	pool, err := database.Open(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
 	rdb, err := openRedis(cfg.RedisURL)
 	if err != nil {
 		return err
@@ -165,10 +179,15 @@ func runNotify(ctx context.Context, log *slog.Logger, cfg *config.Config) error 
 	defer rdb.Close()
 
 	health := lifecycle.NewHealth(2 * time.Second)
+	health.AddCheck("postgres", pool.Ping)
 	health.AddCheck("redis", func(ctx context.Context) error { return rdb.Ping(ctx).Err() })
 
-	// The WebSocket endpoint is added in M2.
-	return server(log, cfg, http.NewServeMux(), health).Run(ctx)
+	hub := notify.NewHub(rdb, pool, signer, log)
+	mux := http.NewServeMux()
+	mux.Handle("GET "+wire.Path, hub)
+	s := server(log, cfg, mux, health)
+	s.Tasks = append(s.Tasks, hub.Run)
+	return s.Run(ctx)
 }
 
 func runWorker(ctx context.Context, log *slog.Logger, cfg *config.Config, job string) error {

@@ -36,6 +36,10 @@ type Credentials struct {
 	AccessToken       string `json:"access_token"`
 	AccessExpiresUnix int64  `json:"access_expires_unix"`
 	RefreshToken      string `json:"refresh_token"`
+	// NotifyURL is the notify role's base URL (ws:// or wss://).
+	NotifyURL string `json:"notify_url,omitempty"`
+	// DeviceName names this device in conflict copies.
+	DeviceName string `json:"device_name,omitempty"`
 }
 
 const credentialsFile = "credentials.json"
@@ -187,6 +191,12 @@ func (s *Session) token(ctx context.Context, force bool) (string, error) {
 		return "", fmt.Errorf("save refreshed credentials: %w", err)
 	}
 	return s.cred.AccessToken, nil
+}
+
+// AccessToken returns a valid access token, refreshing it if needed; with
+// force it is refreshed regardless (e.g. after the server rejected it).
+func (s *Session) AccessToken(ctx context.Context, force bool) (string, error) {
+	return s.token(ctx, force)
 }
 
 var authPrefix = "/" + dbxv1.AuthService_ServiceDesc.ServiceName + "/"

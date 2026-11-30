@@ -986,6 +986,355 @@ func (x *DeleteFileResponse) GetLatestRev() int64 {
 	return 0
 }
 
+type ListChangesRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	NsId  int64                  `protobuf:"varint,1,opt,name=ns_id,json=nsId,proto3" json:"ns_id,omitempty"`
+	// Last seq already applied; 0 for none.
+	Cursor int64 `protobuf:"varint,2,opt,name=cursor,proto3" json:"cursor,omitempty"`
+	// Default and maximum 1000.
+	Limit         int32 `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListChangesRequest) Reset() {
+	*x = ListChangesRequest{}
+	mi := &file_dbx_v1_metadata_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListChangesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListChangesRequest) ProtoMessage() {}
+
+func (x *ListChangesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_metadata_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListChangesRequest.ProtoReflect.Descriptor instead.
+func (*ListChangesRequest) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_metadata_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *ListChangesRequest) GetNsId() int64 {
+	if x != nil {
+		return x.NsId
+	}
+	return 0
+}
+
+func (x *ListChangesRequest) GetCursor() int64 {
+	if x != nil {
+		return x.Cursor
+	}
+	return 0
+}
+
+func (x *ListChangesRequest) GetLimit() int32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+type ListChangesResponse struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Changes []*Change              `protobuf:"bytes,1,rep,name=changes,proto3" json:"changes,omitempty"`
+	// Seq of the last change returned, or the request cursor if none.
+	NewCursor int64 `protobuf:"varint,2,opt,name=new_cursor,json=newCursor,proto3" json:"new_cursor,omitempty"`
+	HasMore   bool  `protobuf:"varint,3,opt,name=has_more,json=hasMore,proto3" json:"has_more,omitempty"`
+	// The cursor cannot be continued (compacted away, or newer than the
+	// journal): do a full resync. changes is empty.
+	Reset_        bool `protobuf:"varint,4,opt,name=reset,proto3" json:"reset,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListChangesResponse) Reset() {
+	*x = ListChangesResponse{}
+	mi := &file_dbx_v1_metadata_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListChangesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListChangesResponse) ProtoMessage() {}
+
+func (x *ListChangesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_metadata_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListChangesResponse.ProtoReflect.Descriptor instead.
+func (*ListChangesResponse) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_metadata_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *ListChangesResponse) GetChanges() []*Change {
+	if x != nil {
+		return x.Changes
+	}
+	return nil
+}
+
+func (x *ListChangesResponse) GetNewCursor() int64 {
+	if x != nil {
+		return x.NewCursor
+	}
+	return 0
+}
+
+func (x *ListChangesResponse) GetHasMore() bool {
+	if x != nil {
+		return x.HasMore
+	}
+	return false
+}
+
+func (x *ListChangesResponse) GetReset_() bool {
+	if x != nil {
+		return x.Reset_
+	}
+	return false
+}
+
+type Change struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	FileId string                 `protobuf:"bytes,1,opt,name=file_id,json=fileId,proto3" json:"file_id,omitempty"`
+	// add | modify | delete | move | restore
+	Op   string `protobuf:"bytes,2,opt,name=op,proto3" json:"op,omitempty"`
+	Path string `protobuf:"bytes,3,opt,name=path,proto3" json:"path,omitempty"`
+	// For moves.
+	OldPath string `protobuf:"bytes,4,opt,name=old_path,json=oldPath,proto3" json:"old_path,omitempty"`
+	// 0 for deletes.
+	Rev int64 `protobuf:"varint,5,opt,name=rev,proto3" json:"rev,omitempty"`
+	// The fields below are empty for folders and deletes.
+	Size              int64       `protobuf:"varint,6,opt,name=size,proto3" json:"size,omitempty"`
+	Blocks            []*BlockRef `protobuf:"bytes,7,rep,name=blocks,proto3" json:"blocks,omitempty"`
+	IsDir             bool        `protobuf:"varint,8,opt,name=is_dir,json=isDir,proto3" json:"is_dir,omitempty"`
+	Seq               int64       `protobuf:"varint,9,opt,name=seq,proto3" json:"seq,omitempty"`
+	ContentHash       []byte      `protobuf:"bytes,10,opt,name=content_hash,json=contentHash,proto3" json:"content_hash,omitempty"`
+	ClientMtimeUnixMs int64       `protobuf:"varint,11,opt,name=client_mtime_unix_ms,json=clientMtimeUnixMs,proto3" json:"client_mtime_unix_ms,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *Change) Reset() {
+	*x = Change{}
+	mi := &file_dbx_v1_metadata_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Change) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Change) ProtoMessage() {}
+
+func (x *Change) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_metadata_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Change.ProtoReflect.Descriptor instead.
+func (*Change) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_metadata_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *Change) GetFileId() string {
+	if x != nil {
+		return x.FileId
+	}
+	return ""
+}
+
+func (x *Change) GetOp() string {
+	if x != nil {
+		return x.Op
+	}
+	return ""
+}
+
+func (x *Change) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *Change) GetOldPath() string {
+	if x != nil {
+		return x.OldPath
+	}
+	return ""
+}
+
+func (x *Change) GetRev() int64 {
+	if x != nil {
+		return x.Rev
+	}
+	return 0
+}
+
+func (x *Change) GetSize() int64 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
+}
+
+func (x *Change) GetBlocks() []*BlockRef {
+	if x != nil {
+		return x.Blocks
+	}
+	return nil
+}
+
+func (x *Change) GetIsDir() bool {
+	if x != nil {
+		return x.IsDir
+	}
+	return false
+}
+
+func (x *Change) GetSeq() int64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+func (x *Change) GetContentHash() []byte {
+	if x != nil {
+		return x.ContentHash
+	}
+	return nil
+}
+
+func (x *Change) GetClientMtimeUnixMs() int64 {
+	if x != nil {
+		return x.ClientMtimeUnixMs
+	}
+	return 0
+}
+
+type GetLatestCursorRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NsId          int64                  `protobuf:"varint,1,opt,name=ns_id,json=nsId,proto3" json:"ns_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetLatestCursorRequest) Reset() {
+	*x = GetLatestCursorRequest{}
+	mi := &file_dbx_v1_metadata_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetLatestCursorRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetLatestCursorRequest) ProtoMessage() {}
+
+func (x *GetLatestCursorRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_metadata_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetLatestCursorRequest.ProtoReflect.Descriptor instead.
+func (*GetLatestCursorRequest) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_metadata_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *GetLatestCursorRequest) GetNsId() int64 {
+	if x != nil {
+		return x.NsId
+	}
+	return 0
+}
+
+type GetLatestCursorResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Cursor        int64                  `protobuf:"varint,1,opt,name=cursor,proto3" json:"cursor,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetLatestCursorResponse) Reset() {
+	*x = GetLatestCursorResponse{}
+	mi := &file_dbx_v1_metadata_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetLatestCursorResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetLatestCursorResponse) ProtoMessage() {}
+
+func (x *GetLatestCursorResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_metadata_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetLatestCursorResponse.ProtoReflect.Descriptor instead.
+func (*GetLatestCursorResponse) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_metadata_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *GetLatestCursorResponse) GetCursor() int64 {
+	if x != nil {
+		return x.Cursor
+	}
+	return 0
+}
+
 var File_dbx_v1_metadata_proto protoreflect.FileDescriptor
 
 const file_dbx_v1_metadata_proto_rawDesc = "" +
@@ -1069,8 +1418,37 @@ const file_dbx_v1_metadata_proto_rawDesc = "" +
 	"latest_rev\x18\x03 \x01(\x03R\tlatestRev\"\x1e\n" +
 	"\x06Status\x12\x06\n" +
 	"\x02OK\x10\x00\x12\f\n" +
-	"\bCONFLICT\x10\x012\xe3\x02\n" +
-	"\x0fMetadataService\x12<\n" +
+	"\bCONFLICT\x10\x01\"W\n" +
+	"\x12ListChangesRequest\x12\x13\n" +
+	"\x05ns_id\x18\x01 \x01(\x03R\x04nsId\x12\x16\n" +
+	"\x06cursor\x18\x02 \x01(\x03R\x06cursor\x12\x14\n" +
+	"\x05limit\x18\x03 \x01(\x05R\x05limit\"\x8f\x01\n" +
+	"\x13ListChangesResponse\x12(\n" +
+	"\achanges\x18\x01 \x03(\v2\x0e.dbx.v1.ChangeR\achanges\x12\x1d\n" +
+	"\n" +
+	"new_cursor\x18\x02 \x01(\x03R\tnewCursor\x12\x19\n" +
+	"\bhas_more\x18\x03 \x01(\bR\ahasMore\x12\x14\n" +
+	"\x05reset\x18\x04 \x01(\bR\x05reset\"\xad\x02\n" +
+	"\x06Change\x12\x17\n" +
+	"\afile_id\x18\x01 \x01(\tR\x06fileId\x12\x0e\n" +
+	"\x02op\x18\x02 \x01(\tR\x02op\x12\x12\n" +
+	"\x04path\x18\x03 \x01(\tR\x04path\x12\x19\n" +
+	"\bold_path\x18\x04 \x01(\tR\aoldPath\x12\x10\n" +
+	"\x03rev\x18\x05 \x01(\x03R\x03rev\x12\x12\n" +
+	"\x04size\x18\x06 \x01(\x03R\x04size\x12(\n" +
+	"\x06blocks\x18\a \x03(\v2\x10.dbx.v1.BlockRefR\x06blocks\x12\x15\n" +
+	"\x06is_dir\x18\b \x01(\bR\x05isDir\x12\x10\n" +
+	"\x03seq\x18\t \x01(\x03R\x03seq\x12!\n" +
+	"\fcontent_hash\x18\n" +
+	" \x01(\fR\vcontentHash\x12/\n" +
+	"\x14client_mtime_unix_ms\x18\v \x01(\x03R\x11clientMtimeUnixMs\"-\n" +
+	"\x16GetLatestCursorRequest\x12\x13\n" +
+	"\x05ns_id\x18\x01 \x01(\x03R\x04nsId\"1\n" +
+	"\x17GetLatestCursorResponse\x12\x16\n" +
+	"\x06cursor\x18\x01 \x01(\x03R\x06cursor2\xff\x03\n" +
+	"\x0fMetadataService\x12F\n" +
+	"\vListChanges\x12\x1a.dbx.v1.ListChangesRequest\x1a\x1b.dbx.v1.ListChangesResponse\x12R\n" +
+	"\x0fGetLatestCursor\x12\x1e.dbx.v1.GetLatestCursorRequest\x1a\x1f.dbx.v1.GetLatestCursorResponse\x12<\n" +
 	"\n" +
 	"ListFolder\x12\x19.dbx.v1.ListFolderRequest\x1a\x11.dbx.v1.FileEntry0\x01\x12C\n" +
 	"\n" +
@@ -1093,48 +1471,59 @@ func file_dbx_v1_metadata_proto_rawDescGZIP() []byte {
 }
 
 var file_dbx_v1_metadata_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_dbx_v1_metadata_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_dbx_v1_metadata_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
 var file_dbx_v1_metadata_proto_goTypes = []any{
-	(CommitFileResponse_Status)(0), // 0: dbx.v1.CommitFileResponse.Status
-	(MoveFileResponse_Status)(0),   // 1: dbx.v1.MoveFileResponse.Status
-	(DeleteFileResponse_Status)(0), // 2: dbx.v1.DeleteFileResponse.Status
-	(*BlockRef)(nil),               // 3: dbx.v1.BlockRef
-	(*BlockTransfer)(nil),          // 4: dbx.v1.BlockTransfer
-	(*ListFolderRequest)(nil),      // 5: dbx.v1.ListFolderRequest
-	(*FileEntry)(nil),              // 6: dbx.v1.FileEntry
-	(*CommitFileRequest)(nil),      // 7: dbx.v1.CommitFileRequest
-	(*CommitFileResponse)(nil),     // 8: dbx.v1.CommitFileResponse
-	(*CreateFolderRequest)(nil),    // 9: dbx.v1.CreateFolderRequest
-	(*CreateFolderResponse)(nil),   // 10: dbx.v1.CreateFolderResponse
-	(*MoveFileRequest)(nil),        // 11: dbx.v1.MoveFileRequest
-	(*MoveFileResponse)(nil),       // 12: dbx.v1.MoveFileResponse
-	(*DeleteFileRequest)(nil),      // 13: dbx.v1.DeleteFileRequest
-	(*DeleteFileResponse)(nil),     // 14: dbx.v1.DeleteFileResponse
-	nil,                            // 15: dbx.v1.BlockTransfer.HeadersEntry
+	(CommitFileResponse_Status)(0),  // 0: dbx.v1.CommitFileResponse.Status
+	(MoveFileResponse_Status)(0),    // 1: dbx.v1.MoveFileResponse.Status
+	(DeleteFileResponse_Status)(0),  // 2: dbx.v1.DeleteFileResponse.Status
+	(*BlockRef)(nil),                // 3: dbx.v1.BlockRef
+	(*BlockTransfer)(nil),           // 4: dbx.v1.BlockTransfer
+	(*ListFolderRequest)(nil),       // 5: dbx.v1.ListFolderRequest
+	(*FileEntry)(nil),               // 6: dbx.v1.FileEntry
+	(*CommitFileRequest)(nil),       // 7: dbx.v1.CommitFileRequest
+	(*CommitFileResponse)(nil),      // 8: dbx.v1.CommitFileResponse
+	(*CreateFolderRequest)(nil),     // 9: dbx.v1.CreateFolderRequest
+	(*CreateFolderResponse)(nil),    // 10: dbx.v1.CreateFolderResponse
+	(*MoveFileRequest)(nil),         // 11: dbx.v1.MoveFileRequest
+	(*MoveFileResponse)(nil),        // 12: dbx.v1.MoveFileResponse
+	(*DeleteFileRequest)(nil),       // 13: dbx.v1.DeleteFileRequest
+	(*DeleteFileResponse)(nil),      // 14: dbx.v1.DeleteFileResponse
+	(*ListChangesRequest)(nil),      // 15: dbx.v1.ListChangesRequest
+	(*ListChangesResponse)(nil),     // 16: dbx.v1.ListChangesResponse
+	(*Change)(nil),                  // 17: dbx.v1.Change
+	(*GetLatestCursorRequest)(nil),  // 18: dbx.v1.GetLatestCursorRequest
+	(*GetLatestCursorResponse)(nil), // 19: dbx.v1.GetLatestCursorResponse
+	nil,                             // 20: dbx.v1.BlockTransfer.HeadersEntry
 }
 var file_dbx_v1_metadata_proto_depIdxs = []int32{
-	15, // 0: dbx.v1.BlockTransfer.headers:type_name -> dbx.v1.BlockTransfer.HeadersEntry
+	20, // 0: dbx.v1.BlockTransfer.headers:type_name -> dbx.v1.BlockTransfer.HeadersEntry
 	3,  // 1: dbx.v1.FileEntry.blocks:type_name -> dbx.v1.BlockRef
 	3,  // 2: dbx.v1.CommitFileRequest.blocks:type_name -> dbx.v1.BlockRef
 	0,  // 3: dbx.v1.CommitFileResponse.status:type_name -> dbx.v1.CommitFileResponse.Status
 	4,  // 4: dbx.v1.CommitFileResponse.need:type_name -> dbx.v1.BlockTransfer
 	1,  // 5: dbx.v1.MoveFileResponse.status:type_name -> dbx.v1.MoveFileResponse.Status
 	2,  // 6: dbx.v1.DeleteFileResponse.status:type_name -> dbx.v1.DeleteFileResponse.Status
-	5,  // 7: dbx.v1.MetadataService.ListFolder:input_type -> dbx.v1.ListFolderRequest
-	7,  // 8: dbx.v1.MetadataService.CommitFile:input_type -> dbx.v1.CommitFileRequest
-	9,  // 9: dbx.v1.MetadataService.CreateFolder:input_type -> dbx.v1.CreateFolderRequest
-	11, // 10: dbx.v1.MetadataService.MoveFile:input_type -> dbx.v1.MoveFileRequest
-	13, // 11: dbx.v1.MetadataService.DeleteFile:input_type -> dbx.v1.DeleteFileRequest
-	6,  // 12: dbx.v1.MetadataService.ListFolder:output_type -> dbx.v1.FileEntry
-	8,  // 13: dbx.v1.MetadataService.CommitFile:output_type -> dbx.v1.CommitFileResponse
-	10, // 14: dbx.v1.MetadataService.CreateFolder:output_type -> dbx.v1.CreateFolderResponse
-	12, // 15: dbx.v1.MetadataService.MoveFile:output_type -> dbx.v1.MoveFileResponse
-	14, // 16: dbx.v1.MetadataService.DeleteFile:output_type -> dbx.v1.DeleteFileResponse
-	12, // [12:17] is the sub-list for method output_type
-	7,  // [7:12] is the sub-list for method input_type
-	7,  // [7:7] is the sub-list for extension type_name
-	7,  // [7:7] is the sub-list for extension extendee
-	0,  // [0:7] is the sub-list for field type_name
+	17, // 7: dbx.v1.ListChangesResponse.changes:type_name -> dbx.v1.Change
+	3,  // 8: dbx.v1.Change.blocks:type_name -> dbx.v1.BlockRef
+	15, // 9: dbx.v1.MetadataService.ListChanges:input_type -> dbx.v1.ListChangesRequest
+	18, // 10: dbx.v1.MetadataService.GetLatestCursor:input_type -> dbx.v1.GetLatestCursorRequest
+	5,  // 11: dbx.v1.MetadataService.ListFolder:input_type -> dbx.v1.ListFolderRequest
+	7,  // 12: dbx.v1.MetadataService.CommitFile:input_type -> dbx.v1.CommitFileRequest
+	9,  // 13: dbx.v1.MetadataService.CreateFolder:input_type -> dbx.v1.CreateFolderRequest
+	11, // 14: dbx.v1.MetadataService.MoveFile:input_type -> dbx.v1.MoveFileRequest
+	13, // 15: dbx.v1.MetadataService.DeleteFile:input_type -> dbx.v1.DeleteFileRequest
+	16, // 16: dbx.v1.MetadataService.ListChanges:output_type -> dbx.v1.ListChangesResponse
+	19, // 17: dbx.v1.MetadataService.GetLatestCursor:output_type -> dbx.v1.GetLatestCursorResponse
+	6,  // 18: dbx.v1.MetadataService.ListFolder:output_type -> dbx.v1.FileEntry
+	8,  // 19: dbx.v1.MetadataService.CommitFile:output_type -> dbx.v1.CommitFileResponse
+	10, // 20: dbx.v1.MetadataService.CreateFolder:output_type -> dbx.v1.CreateFolderResponse
+	12, // 21: dbx.v1.MetadataService.MoveFile:output_type -> dbx.v1.MoveFileResponse
+	14, // 22: dbx.v1.MetadataService.DeleteFile:output_type -> dbx.v1.DeleteFileResponse
+	16, // [16:23] is the sub-list for method output_type
+	9,  // [9:16] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_dbx_v1_metadata_proto_init() }
@@ -1148,7 +1537,7 @@ func file_dbx_v1_metadata_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_dbx_v1_metadata_proto_rawDesc), len(file_dbx_v1_metadata_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   13,
+			NumMessages:   18,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

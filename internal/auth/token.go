@@ -66,6 +66,21 @@ func (s *Signer) Issue(p Principal) (string, time.Time, error) {
 
 // Verify checks an access token and returns its principal.
 func (s *Signer) Verify(token string) (Principal, error) {
+	p, _, err := s.VerifyExpiry(token)
+	return p, err
+}
+
+// VerifyExpiry is Verify that also returns when the token expires, for
+// long-lived connections that must end with their token (design.md §6.1).
+func (s *Signer) VerifyExpiry(token string) (Principal, time.Time, error) {
+	p, c, err := s.verify(token)
+	if err != nil {
+		return Principal{}, time.Time{}, err
+	}
+	return p, c.ExpiresAt.Time, nil
+}
+
+func (s *Signer) verify(token string) (Principal, *claims, error) {
 	var c claims
 	_, err := jwt.ParseWithClaims(token, &c, func(*jwt.Token) (any, error) { return s.key, nil },
 		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
@@ -74,17 +89,17 @@ func (s *Signer) Verify(token string) (Principal, error) {
 		jwt.WithTimeFunc(s.now),
 	)
 	if err != nil {
-		return Principal{}, err
+		return Principal{}, nil, err
 	}
 	uid, err := strconv.ParseInt(c.Subject, 10, 64)
 	if err != nil || uid <= 0 {
-		return Principal{}, errors.New("auth: bad subject")
+		return Principal{}, nil, errors.New("auth: bad subject")
 	}
 	did, err := uuid.Parse(c.DeviceID)
 	if err != nil {
-		return Principal{}, errors.New("auth: bad device id")
+		return Principal{}, nil, errors.New("auth: bad device id")
 	}
-	return Principal{UserID: uid, DeviceID: did}, nil
+	return Principal{UserID: uid, DeviceID: did}, &c, nil
 }
 
 // newRefreshToken returns a random opaque token and the hash stored in the

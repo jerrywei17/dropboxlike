@@ -10,17 +10,24 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 
 	"dropboxlike/internal/auth"
 	"dropboxlike/internal/blobstore/s3"
 	"dropboxlike/internal/clientapi"
+	"dropboxlike/internal/metadata"
+	"dropboxlike/internal/notify"
+	"dropboxlike/internal/notify/wire"
 	"dropboxlike/internal/rpcserver"
 	"dropboxlike/internal/testutil/pgtest"
 	"dropboxlike/internal/transfer"
@@ -28,12 +35,19 @@ import (
 )
 
 type env struct {
-	t    *testing.T
-	addr string
-	db   *pgxpool.Pool
+	t         *testing.T
+	addr      string
+	db        *pgxpool.Pool
+	notifyURL string // set by newEnvWithNotify
 }
 
-func newEnv(t *testing.T) *env {
+func newEnv(t *testing.T) *env { return startEnv(t, false) }
+
+// newEnvWithNotify also runs the notify role (needs Redis at
+// DBX_REDIS_URL) and publishes writes to it.
+func newEnvWithNotify(t *testing.T) *env { return startEnv(t, true) }
+
+func startEnv(t *testing.T, withNotify bool) *env {
 	t.Helper()
 	if os.Getenv("DBX_TEST_S3") != "1" {
 		t.Skip("set DBX_TEST_S3=1 and DBX_BLOB_* to run against MinIO")
@@ -58,7 +72,31 @@ func newEnv(t *testing.T) *env {
 	if testing.Verbose() {
 		log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
-	srv := rpcserver.NewAPI(rpcserver.API{Log: log, DB: db, Blobs: blobs, Signer: signer, DefaultQuota: 1 << 40})
+	var pub metadata.Notifier
+	var notifyURL string
+	if withNotify {
+		url := os.Getenv("DBX_REDIS_URL")
+		if url == "" {
+			t.Skip("set DBX_REDIS_URL to run with notifications")
+		}
+		opts, err := redis.ParseURL(url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rdb := redis.NewClient(opts)
+		t.Cleanup(func() { rdb.Close() })
+		pub = &notify.Publisher{Redis: rdb, Log: log}
+		hub := notify.NewHub(rdb, db, signer, log)
+		hctx, stop := context.WithCancel(context.Background())
+		hubDone := make(chan struct{})
+		go func() { _ = hub.Run(hctx); close(hubDone) }()
+		mux := http.NewServeMux()
+		mux.Handle("GET "+wire.Path, hub)
+		hs := httptest.NewServer(mux)
+		t.Cleanup(func() { stop(); <-hubDone; hs.Close() })
+		notifyURL = "ws" + strings.TrimPrefix(hs.URL, "http")
+	}
+	srv := rpcserver.NewAPI(rpcserver.API{Log: log, DB: db, Blobs: blobs, Signer: signer, DefaultQuota: 1 << 40, Notify: pub})
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -72,7 +110,7 @@ func newEnv(t *testing.T) *env {
 			t.Errorf("grpc server: %v", err)
 		}
 	})
-	return &env{t: t, addr: ln.Addr().String(), db: db}
+	return &env{t: t, addr: ln.Addr().String(), db: db, notifyURL: notifyURL}
 }
 
 func ctx(t *testing.T) context.Context {
@@ -119,7 +157,7 @@ func (e *env) login(email, device string) *client {
 		e.t.Fatalf("login %s: %v", email, err)
 	}
 	dir := filepath.Join(e.t.TempDir(), "config-"+device)
-	cred := &clientapi.Credentials{Server: e.addr}
+	cred := &clientapi.Credentials{Server: e.addr, NotifyURL: e.notifyURL, DeviceName: device}
 	cred.FromToken(resp)
 	if err := clientapi.SaveCredentials(dir, cred); err != nil {
 		e.t.Fatal(err)

@@ -113,6 +113,45 @@ func contentHash(blocks []chunker.Block) []byte {
 	return chunker.ContentHash(hs)
 }
 
+// Hashed is a chunked local file and the stat it was chunked under.
+type Hashed struct {
+	Abs    string
+	Info   fs.FileInfo
+	Blocks []chunker.Block
+}
+
+// ContentHash is the file's content hash (design.md §6.2).
+func (h Hashed) ContentHash() []byte { return contentHash(h.Blocks) }
+
+// HashFile chunks a regular file. It returns ErrFileChanged if the file
+// changed while it was read, so a half-written file is never committed.
+func HashFile(abs string) (Hashed, error) {
+	f, err := os.Open(abs)
+	if err != nil {
+		return Hashed{}, err
+	}
+	defer f.Close()
+	before, err := f.Stat()
+	if err != nil {
+		return Hashed{}, err
+	}
+	if !before.Mode().IsRegular() {
+		return Hashed{}, errors.New("not a regular file")
+	}
+	blocks, err := chunker.Split(f, chunker.Default)
+	if err != nil {
+		return Hashed{}, err
+	}
+	after, err := os.Lstat(abs)
+	if err != nil {
+		return Hashed{}, err
+	}
+	if !sameStat(before, after) || !os.SameFile(before, after) {
+		return Hashed{}, ErrFileChanged
+	}
+	return Hashed{Abs: abs, Info: before, Blocks: blocks}, nil
+}
+
 // localPath maps a server path below remoteRoot to a path below localRoot,
 // refusing anything that would escape it.
 // remoteRoot may differ in case from the stored spelling the server returns.

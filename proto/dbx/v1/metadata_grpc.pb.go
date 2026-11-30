@@ -19,11 +19,13 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	MetadataService_ListFolder_FullMethodName   = "/dbx.v1.MetadataService/ListFolder"
-	MetadataService_CommitFile_FullMethodName   = "/dbx.v1.MetadataService/CommitFile"
-	MetadataService_CreateFolder_FullMethodName = "/dbx.v1.MetadataService/CreateFolder"
-	MetadataService_MoveFile_FullMethodName     = "/dbx.v1.MetadataService/MoveFile"
-	MetadataService_DeleteFile_FullMethodName   = "/dbx.v1.MetadataService/DeleteFile"
+	MetadataService_ListChanges_FullMethodName     = "/dbx.v1.MetadataService/ListChanges"
+	MetadataService_GetLatestCursor_FullMethodName = "/dbx.v1.MetadataService/GetLatestCursor"
+	MetadataService_ListFolder_FullMethodName      = "/dbx.v1.MetadataService/ListFolder"
+	MetadataService_CommitFile_FullMethodName      = "/dbx.v1.MetadataService/CommitFile"
+	MetadataService_CreateFolder_FullMethodName    = "/dbx.v1.MetadataService/CreateFolder"
+	MetadataService_MoveFile_FullMethodName        = "/dbx.v1.MetadataService/MoveFile"
+	MetadataService_DeleteFile_FullMethodName      = "/dbx.v1.MetadataService/DeleteFile"
 )
 
 // MetadataServiceClient is the client API for MetadataService service.
@@ -34,6 +36,13 @@ const (
 // Paths are NFC, start with "/" and have no trailing "/"; "/" is the
 // namespace root. See docs/design.md §6.
 type MetadataServiceClient interface {
+	// ListChanges returns journal entries after cursor, oldest first. Each
+	// Change carries the full state of its file after that entry, so
+	// applying them in order is idempotent (design.md §6.1).
+	ListChanges(ctx context.Context, in *ListChangesRequest, opts ...grpc.CallOption) (*ListChangesResponse, error)
+	// GetLatestCursor returns the namespace's latest journal seq. A full
+	// resync takes it before ListFolder, then pulls changes from it.
+	GetLatestCursor(ctx context.Context, in *GetLatestCursorRequest, opts ...grpc.CallOption) (*GetLatestCursorResponse, error)
 	// ListFolder streams the live entries under path, sorted by path.
 	ListFolder(ctx context.Context, in *ListFolderRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[FileEntry], error)
 	// CommitFile creates or modifies a file. It is idempotent: call it again
@@ -52,6 +61,26 @@ type metadataServiceClient struct {
 
 func NewMetadataServiceClient(cc grpc.ClientConnInterface) MetadataServiceClient {
 	return &metadataServiceClient{cc}
+}
+
+func (c *metadataServiceClient) ListChanges(ctx context.Context, in *ListChangesRequest, opts ...grpc.CallOption) (*ListChangesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListChangesResponse)
+	err := c.cc.Invoke(ctx, MetadataService_ListChanges_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *metadataServiceClient) GetLatestCursor(ctx context.Context, in *GetLatestCursorRequest, opts ...grpc.CallOption) (*GetLatestCursorResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetLatestCursorResponse)
+	err := c.cc.Invoke(ctx, MetadataService_GetLatestCursor_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (c *metadataServiceClient) ListFolder(ctx context.Context, in *ListFolderRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[FileEntry], error) {
@@ -121,6 +150,13 @@ func (c *metadataServiceClient) DeleteFile(ctx context.Context, in *DeleteFileRe
 // Paths are NFC, start with "/" and have no trailing "/"; "/" is the
 // namespace root. See docs/design.md §6.
 type MetadataServiceServer interface {
+	// ListChanges returns journal entries after cursor, oldest first. Each
+	// Change carries the full state of its file after that entry, so
+	// applying them in order is idempotent (design.md §6.1).
+	ListChanges(context.Context, *ListChangesRequest) (*ListChangesResponse, error)
+	// GetLatestCursor returns the namespace's latest journal seq. A full
+	// resync takes it before ListFolder, then pulls changes from it.
+	GetLatestCursor(context.Context, *GetLatestCursorRequest) (*GetLatestCursorResponse, error)
 	// ListFolder streams the live entries under path, sorted by path.
 	ListFolder(*ListFolderRequest, grpc.ServerStreamingServer[FileEntry]) error
 	// CommitFile creates or modifies a file. It is idempotent: call it again
@@ -141,6 +177,12 @@ type MetadataServiceServer interface {
 // pointer dereference when methods are called.
 type UnimplementedMetadataServiceServer struct{}
 
+func (UnimplementedMetadataServiceServer) ListChanges(context.Context, *ListChangesRequest) (*ListChangesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListChanges not implemented")
+}
+func (UnimplementedMetadataServiceServer) GetLatestCursor(context.Context, *GetLatestCursorRequest) (*GetLatestCursorResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetLatestCursor not implemented")
+}
 func (UnimplementedMetadataServiceServer) ListFolder(*ListFolderRequest, grpc.ServerStreamingServer[FileEntry]) error {
 	return status.Error(codes.Unimplemented, "method ListFolder not implemented")
 }
@@ -175,6 +217,42 @@ func RegisterMetadataServiceServer(s grpc.ServiceRegistrar, srv MetadataServiceS
 		t.testEmbeddedByValue()
 	}
 	s.RegisterService(&MetadataService_ServiceDesc, srv)
+}
+
+func _MetadataService_ListChanges_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListChangesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).ListChanges(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_ListChanges_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).ListChanges(ctx, req.(*ListChangesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MetadataService_GetLatestCursor_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetLatestCursorRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).GetLatestCursor(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_GetLatestCursor_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).GetLatestCursor(ctx, req.(*GetLatestCursorRequest))
+	}
+	return interceptor(ctx, in, info, handler)
 }
 
 func _MetadataService_ListFolder_Handler(srv interface{}, stream grpc.ServerStream) error {
@@ -267,6 +345,14 @@ var MetadataService_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "dbx.v1.MetadataService",
 	HandlerType: (*MetadataServiceServer)(nil),
 	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "ListChanges",
+			Handler:    _MetadataService_ListChanges_Handler,
+		},
+		{
+			MethodName: "GetLatestCursor",
+			Handler:    _MetadataService_GetLatestCursor_Handler,
+		},
 		{
 			MethodName: "CommitFile",
 			Handler:    _MetadataService_CommitFile_Handler,

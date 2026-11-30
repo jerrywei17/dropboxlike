@@ -30,6 +30,8 @@ type API struct {
 	Blobs        blobstore.BlobStore
 	Signer       *auth.Signer
 	DefaultQuota int64
+	// Notify is told about every committed write; nil disables it.
+	Notify metadata.Notifier
 }
 
 // NewAPI returns a gRPC server with AuthService, MetadataService and
@@ -38,7 +40,7 @@ func NewAPI(a API) *grpc.Server {
 	srv := New(a.Log, a.Signer)
 	blocks := &blockstore.Service{DB: a.DB, Blobs: a.Blobs, Log: a.Log}
 	dbxv1.RegisterAuthServiceServer(srv, &auth.Service{DB: a.DB, Signer: a.Signer, Log: a.Log, DefaultQuota: a.DefaultQuota})
-	dbxv1.RegisterMetadataServiceServer(srv, &metadata.Service{DB: a.DB, Blocks: blocks, Log: a.Log})
+	dbxv1.RegisterMetadataServiceServer(srv, &metadata.Service{DB: a.DB, Blocks: blocks, Log: a.Log, Notify: a.Notify})
 	dbxv1.RegisterBlockServiceServer(srv, blocks)
 	return srv
 }

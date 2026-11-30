@@ -373,6 +373,10 @@ sequenceDiagram
 - 通知只帶「該 namespace 最新 seq」，**不帶變更內容**。客戶端若發現 `latest_seq > cursor` 才去拉。
 - 通知遺失、重複、亂序都沒關係：拉取 journal 是冪等的。
 - WebSocket 斷線時，客戶端退回每 60 秒輪詢 `ListChanges`；重連後立即拉一次補齊。
+- **Redis 頻道**：每個 namespace 一個頻道 `dbx:ns:{ns_id}`，內容是該次寫入 transaction 的最後一個 seq（十進位字串）。Metadata Service 在 transaction **commit 之後**發布；發布失敗只記日誌，不影響寫入結果（通知只是提示）。
+- **Notification Service**：每個實例只 `SUBSCRIBE` 目前有本地訂閱者的 namespace 頻道（第一個訂閱者出現時訂閱，最後一個離開時取消）。客戶端訂閱時，伺服器檢查其對該 namespace 的讀取權限，並**立即回送一次該 namespace 目前的 latest_seq**，補上「連線建立前」的空窗。
+- **WebSocket 驗證**：升級請求帶 `Authorization: Bearer <access_token>`（與 gRPC 相同的 JWT）。access token 到期時伺服器以 close code `4001` 關閉連線，客戶端換新 token 後重連；因此撤銷的裝置最多 15 分鐘內失去通知（refresh 已失敗）。Web 前端（M5）無法設定 header，屆時另議（例如 `Sec-WebSocket-Protocol` 帶 token）。
+- **活性**：伺服器每 30 秒送 `{"type":"ping"}`；客戶端 75 秒內沒收到任何訊息就視為斷線並重連（指數退避 1s → 60s）。SIGTERM 時伺服器先送 `{"type":"reconnect"}`，再以 close code `1001`（going away）關閉所有連線；客戶端隨機延遲 0–10 秒後重連到其他實例（§12.2）。
 
 ### 6.2 上傳流程
 
@@ -461,6 +465,7 @@ message TokenResponse {
 
 service MetadataService {   // 其餘服務都要 `authorization: Bearer <access_token>`
   rpc ListChanges(ListChangesRequest) returns (ListChangesResponse);   // M2
+  rpc GetLatestCursor(GetLatestCursorRequest) returns (GetLatestCursorResponse); // M2：namespace 目前最後的 seq
   rpc ListFolder(ListFolderRequest)   returns (stream FileEntry);      // 首次同步 / full resync
   rpc CommitFile(CommitFileRequest)   returns (CommitFileResponse);
   rpc CreateFolder(CreateFolderRequest) returns (CreateFolderResponse); // 已存在同名資料夾時冪等回傳
@@ -494,18 +499,23 @@ message ListChangesResponse {
   repeated Change changes = 1;
   int64  new_cursor = 2;
   bool   has_more   = 3;
-  bool   reset      = 4;   // cursor 太舊，需 full resync
+  bool   reset      = 4;   // cursor 太舊（早於壓實點）或超過最新 seq，需 full resync
 }
-message Change {
+message Change {           // 該 seq 之後此 file_id 的完整狀態，客戶端直接 upsert / 刪除
   string file_id  = 1;
-  string op       = 2;
+  string op       = 2;     // add | modify | delete | move | restore
   string path     = 3;
   string old_path = 4;
-  int64  rev      = 5;
+  int64  rev      = 5;     // delete 為 0
   int64  size     = 6;
   repeated BlockRef blocks = 7;
   bool   is_dir   = 8;
+  int64  seq      = 9;
+  bytes  content_hash = 10;
+  int64  client_mtime_unix_ms = 11;
 }
+message GetLatestCursorRequest  { int64 ns_id = 1; }
+message GetLatestCursorResponse { int64 cursor = 1; }
 
 message CommitFileRequest {
   int64  ns_id      = 1;
@@ -527,14 +537,18 @@ message CommitFileResponse {
 message BlockTransfer { bytes hash = 1; string method = 2; string url = 3; map<string, string> headers = 4; }
 ```
 
-**通知通道**（WebSocket，JSON）：
+**首次同步 / full resync**：先 `GetLatestCursor` 取得 c0，再 `ListFolder("/", recursive)` 建立 Remote tree，然後從 c0 起拉 `ListChanges`。列舉期間發生的變更會被重放一次；因為每筆 Change 都帶該檔案的完整狀態且依 seq 順序套用，重放後的結果與伺服器一致。
+
+**通知通道**（WebSocket，JSON，`GET /v1/notify`，見 §6.1）：
 
 ```json
 // 客戶端 → 伺服器
 {"type": "subscribe", "ns_ids": [17, 203]}
 // 伺服器 → 客戶端
 {"type": "changed", "ns_id": 17, "latest_seq": 1042}
+{"type": "error", "ns_id": 99, "error": "no access to namespace"}
 {"type": "ping"}
+{"type": "reconnect"}   // 伺服器即將關閉
 ```
 
 ---
@@ -621,6 +635,57 @@ Planner 對每個 `file_id`（或路徑）做三方比對：
 被排除的資料夾仍存在於 Remote tree 中（標記 `excluded`），Planner 對其子項不產生下載動作；若本地出現同名資料夾，改名為衝突副本以避免意外合併。
 
 ---
+
+### 7.8 同步循環（M2 實作）
+
+daemon（`client sync LOCAL_DIR`）以「同步輪次」為單位運作，每輪都從實際狀態重新規劃，所以任何一步失敗或被搶先，下一輪自然修正：
+
+1. **檢查同步根目錄**：根目錄必須存在，且其 inode / device（Windows 為 volume serial + file index）與第一次同步時記錄的相同；否則停止同步（§7.2）。
+2. **拉取遠端**：`ListChanges` 直到 `has_more=false`，依序套用到 Remote tree（`reset` 時走 full resync，見 §6.6）。
+3. **掃描本地**：stat 整棵樹（忽略 §7.5 內建規則與 symlink），以 `size + mtime + inode` 命中雜湊快取，只對有變動的檔案重新分塊。分塊前後 stat 不同的檔案視為「寫入中」（busy），本輪不對它做任何動作，稍後再排一輪；「穩定」由 watcher 的 500 ms debounce 保證。mtime 距今 2 秒內的檔案不寫入雜湊快取（下一輪重算），避免 mtime 粒度內的第二次寫入被快取蓋掉。*（M2 每輪 stat 全樹；watcher 事件只用來觸發輪次。檔案數很大時再改為只重掃事件所在子樹。）*
+4. **Planner**（純函式，表格驅動測試）：見下方規則。
+5. **大量刪除保護**：計畫中**要送到伺服器的刪除**（每個項目各算一次）> 1,000，或 ≥ 50 且 > 已同步項目的 25%，就暫停這些刪除（其餘動作照常），直到使用者執行 `client approve-deletes`。比例規則設下限 50，避免小資料夾刪幾個檔就暫停。另外，本地整棵樹是空的而 Synced tree 不是空的時，任何遠端刪除都要確認（根目錄被刪掉再建立時可能沿用同一個 inode，身分檢查抓不到）。只計算「本地 → 伺服器」的刪除：誤刪與掛載點消失都發生在本地；從伺服器套用到本地的刪除，伺服器仍保留版本可復原。
+6. **執行**：若計畫含移動，本輪只執行本地刪除、建資料夾和最上層的移動（祖先也在同方向移動的子項略過），然後立即開下一輪。本地刪除可能騰出移動的目標；**伺服器端刪除要等到下一輪**，因為刪資料夾會連整個子樹一起刪，而子項可能正要在這一輪移出去。沒有移動時依序執行刪除（深者先）→ 建資料夾（淺者先）→ 檔案上傳 / 下載。每個動作成功後立即更新 Synced tree。
+
+**本地項目的身分**（Local tree 沒有 file_id）：先以路徑對應 Synced tree（同路徑、同類型）；剩下的以 inode 對應「原路徑已不存在」的 Synced 項目，視為本地移動。編輯器「寫暫存檔再 rename 覆蓋」會換 inode，但路徑沒變，仍依路徑對應為修改。
+
+**每個 file_id 的三方比對**（S = Synced、L = Local、R = Remote；內容以 content_hash 比較）：
+
+| S | L | R | 動作 |
+|---|---|---|------|
+| 有 | 無 | 無 | 兩邊都刪了：移除 Synced |
+| 有 | 無 | 有，內容未變 | 刪除遠端（`parent_rev` = R.rev） |
+| 有 | 無 | 有，內容改變 | 修改勝出：下載 |
+| 有 | 有，內容未變 | 無 | 刪除本地（刪前確認 stat 未變） |
+| 有 | 有，內容改變 | 無 | 修改勝出：以新檔案上傳到 L 的路徑 |
+| 有 | 有 | 有 | 路徑：只有一邊改名就跟著改；兩邊改成不同名稱時以遠端為準。有移動的那輪只做移動。內容：依 §7.2 的表；兩邊都改且不同 → 本地改名為衝突副本、下載遠端版本 |
+| 無 | — | 有 | 遠端新增：本地同路徑沒東西就下載 / 建資料夾；同路徑同內容（或都是資料夾）就直接記入 Synced；不同就把本地的改名為衝突副本再下載 |
+| 無 | 有（未對應） | — | 本地新增：上傳 / `CreateFolder` |
+
+- **資料夾刪除**：資料夾在一邊被刪、另一邊仍有「要保留」的子孫（被修改、新增或要下載的項目）時，資料夾不刪，改為在刪除的那一邊重建；否則遠端只對最上層資料夾呼叫一次 `DeleteFile`，本地則由深到淺逐一刪除、只 `rmdir` 空資料夾（內建忽略的垃圾檔一併清掉）。
+- **移動目標被佔用**：
+  - 本地改名的目標在遠端已有其他項目 → 本地那份改名為衝突副本（下一輪以本地改名上傳）。
+  - 跟隨遠端改名時，本地目標上的項目：要被刪除 → 同輪先刪；本身也要移走（連鎖或互換名稱）→ 這次移動先停在暫時的兄弟名稱 `名稱 (移動中).副檔名`，下一輪再移到目標（可打破循環）；是「遠端已刪、本地修改」要重建的項目 → 它改名為衝突副本讓出路徑。
+  - 資料夾被刪時，正要移出該資料夾的子項不算「要保留」，不會因此重建資料夾。
+- **Synced tree 每個路徑最多一筆**：記錄某路徑的新狀態時，同路徑上其他（已過時的）項目一併移除；最壞情況是該檔案被當成新檔案再傳一次，不會被刪除。
+- **衝突副本**：`名稱 (裝置名 的衝突副本 YYYY-MM-DD).副檔名`，名稱已存在時再加 ` 2`、` 3`…；副本是本地新檔案，下一輪上傳。M2 已實作上表的衝突行為，§6.4 全部情境的 e2e 覆蓋留給 M3。
+- **下載**：寫入 `.sync-tmp/`，rename 前確認目標仍是計畫時看到的狀態（不存在，或 stat 與 Synced 相同），否則放棄、下一輪重新判斷（§6.3）。
+- **上傳**：分塊時記下 stat；上傳 block 時重讀並驗 hash，不符即放棄本輪。commit 成功後 Synced 記錄的是**分塊時的 stat**，所以上傳期間又被修改的檔案下一輪會再上傳。
+
+**客戶端 SQLite**（`<config-dir>/state.db`，WAL）：
+
+| 表 | 內容 |
+|----|------|
+| `meta` | `ns_id`、`cursor`、`sync_root`、根目錄身分、`approved_deletes` |
+| `remote` | Remote tree：file_id → path、is_dir、rev、size、content_hash、blocks、mtime |
+| `synced` | Synced tree：file_id → path（`path_lower` 唯一）、is_dir、rev、content_hash，以及同步時本地的 inode / size / mtime |
+| `local_index` | 雜湊快取：path_lower → size、mtime、inode、content_hash |
+
+一個 config 目錄只對應一個同步根目錄；以不同的根目錄啟動會被拒絕。
+
+**觸發輪次**：fsnotify 事件（debounce 500 ms）、通知 `latest_seq > cursor`、WebSocket 斷線時每 60 秒、每 10 分鐘兜底、上一輪有 busy 檔案或失敗（退避 1s → 5 分鐘）。
+
+M2 尚未實作：`.syncignore` 與選擇性同步（M3）、多 namespace（M4）、傳輸佇列持久化與限速（M5）。
 
 ## 8. 分享與權限
 
@@ -864,8 +929,8 @@ volumes: { pgdata: {}, miniodata: {} }
 **客戶端在 host 上原生執行，不放進容器**，因為它要監看真實的檔案系統事件。模擬多裝置時，用不同的設定目錄與同步資料夾啟動多個 instance：
 
 ```sh
-go run ./cmd/client --config-dir .dev/clientA --sync-root ~/sync-test/A
-go run ./cmd/client --config-dir .dev/clientB --sync-root ~/sync-test/B
+go run ./cmd/client --config-dir .dev/clientA sync ~/sync-test/A
+go run ./cmd/client --config-dir .dev/clientB sync ~/sync-test/B
 ```
 
 **WSL 注意事項**：repo 放在 WSL 的 Linux 檔案系統（`~/project/dropboxlike`），不要放在 `/mnt/c`。
@@ -948,6 +1013,8 @@ flowchart LR
 | `DBX_SHUTDOWN_DRAIN` | `0s` | `5s`（SIGTERM 後先讓 `/readyz` 失敗、繼續服務，等負載平衡器摘除） |
 | `DBX_SHUTDOWN_TIMEOUT` | `25s` | `25s`（需小於 `terminationGracePeriodSeconds` 減掉 drain） |
 
+各角色需要的變數：api 需要 DB、Redis、物件儲存、JWT；**notify 需要 DB（檢查 namespace 權限、讀最新 seq）、Redis、JWT**；worker 需要 DB 與物件儲存；migrate 只需要 DB。
+
 `.env.example` 的 host 位址是給「服務在 host 上執行」用的（`localhost`）；`make up` 啟動的容器在 `deploy/compose.yaml` 中覆寫成容器內位址（`postgres`、`redis`、`minio`），但 `DBX_BLOB_PUBLIC_ENDPOINT` 仍是 `http://localhost:9000`。
 
 ---
@@ -1004,10 +1071,10 @@ dropboxlike/
 |--------|------|----------|
 | **M0：開發環境** | `compose.yaml`、`Dockerfile`、Makefile、`.env.example`、`BlobStore` 介面（s3 實作）、migration 框架、CI 跑測試 | `make up` 一個指令起整套環境；`/readyz` 回 200 |
 | **M1：單裝置上傳下載** | chunker、Block Service、Metadata 基本 CRUD（CommitFile / CreateFolder / ListFolder / MoveFile / DeleteFile）、AuthService（帳密 + JWT / refresh）、客戶端 CLI（`register` / `login` / `upload` / `ls` / `download`，單向推送與下載，尚無 daemon 與本地 SQLite） | 在 compose 環境上傳 10 GB 資料夾後，在另一個客戶端 `ListFolder` + 下載，內容 hash 完全一致 |
-| **M2：多裝置同步** | Journal、ListChanges、Notification、Watcher、三棵樹 Planner | 兩台裝置互相新增 / 修改 / 刪除 / 改名，P95 < 2 秒收斂 |
-| **M3：衝突與版本** | parent_rev 檢查、衝突副本、版本歷史、回收站、大量刪除保護 | e2e 測試覆蓋 §6.4 所有衝突情境，零資料遺失 |
+| **M2：多裝置同步** | Journal、ListChanges、Notification、Watcher、三棵樹 Planner、daemon（§7.8）；因為 daemon 會傳播刪除，基本的衝突副本與大量刪除保護一併在 M2 實作 | 兩台裝置互相新增 / 修改 / 刪除 / 改名，P95 < 2 秒收斂 |
+| **M3：衝突與版本** | 衝突情境完整覆蓋、版本歷史、回收站、大量刪除的 UI 確認流程；`.syncignore` 與選擇性同步（§7） | e2e 測試覆蓋 §6.4 所有衝突情境，零資料遺失；被忽略或未選取的檔案不上傳、不被刪除 |
 | **M4：分享資料夾** | shared namespace、掛載、權限、多 namespace 訂閱 | 3 個用戶在共享資料夾協作，權限正確 |
-| **M5：Web 與營運** | Web 介面、裝置管理、GC worker、監控告警、admin CLI | 可上線的 beta 版 |
+| **M5：Web 與營運** | Web 介面、裝置管理、GC worker、監控告警、admin CLI；客戶端頻寬限速、傳輸佇列持久化（§7） | 可上線的 beta 版 |
 | **M6：上 GCP** | `gcs` BlobStore 實作、Terraform、Kustomize overlays、CI/CD、Cloud SQL / Memorystore 接線 | staging 環境在 GKE 上通過同一套 e2e 測試 |
 
 ### 13.3 測試策略

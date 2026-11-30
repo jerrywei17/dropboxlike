@@ -124,27 +124,11 @@ func (d *Downloader) downloadFile(ctx context.Context, e *dbxv1.FileEntry, remot
 		return nil
 	}
 
-	f, err := os.CreateTemp(tmpDir, "dl-*")
+	tmpName, err := d.fetchFile(ctx, e, tmpDir, slots)
 	if err != nil {
 		return err
 	}
-	tmpName := f.Name()
 	defer os.Remove(tmpName) // no-op after the rename
-	if err := d.fill(ctx, f, e, slots); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if ms := e.GetClientMtimeUnixMs(); ms > 0 {
-		t := time.UnixMilli(ms)
-		_ = os.Chtimes(tmpName, t, t)
-	}
 	// Re-check right before the rename: a local file that appeared or
 	// changed meanwhile must not be replaced (design.md §6.3 step 5).
 	if _, err := os.Lstat(target); err == nil {
@@ -157,6 +141,50 @@ func (d *Downloader) downloadFile(ctx context.Context, e *dbxv1.FileEntry, remot
 	}
 	d.Stats.Files.Add(1)
 	return nil
+}
+
+// Fetch downloads e into a new file in tmpDir, verified block by block,
+// synced to disk and carrying e's mtime. The caller renames it into place
+// (or removes it).
+func (d *Downloader) Fetch(ctx context.Context, e *dbxv1.FileEntry, tmpDir string) (string, error) {
+	if d.Stats == nil {
+		d.Stats = &Stats{}
+	}
+	par := d.Parallel
+	if par <= 0 {
+		par = DefaultDownloadParallel
+	}
+	return d.fetchFile(ctx, e, tmpDir, make(chan struct{}, par))
+}
+
+func (d *Downloader) fetchFile(ctx context.Context, e *dbxv1.FileEntry, tmpDir string, slots chan struct{}) (string, error) {
+	f, err := os.CreateTemp(tmpDir, "dl-*")
+	if err != nil {
+		return "", err
+	}
+	tmpName := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			f.Close()
+			os.Remove(tmpName)
+		}
+	}()
+	if err := d.fill(ctx, f, e, slots); err != nil {
+		return "", err
+	}
+	if err := f.Sync(); err != nil {
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	if ms := e.GetClientMtimeUnixMs(); ms > 0 {
+		t := time.UnixMilli(ms)
+		_ = os.Chtimes(tmpName, t, t)
+	}
+	ok = true
+	return tmpName, nil
 }
 
 // matchesLocal reports whether target already holds e's content. A

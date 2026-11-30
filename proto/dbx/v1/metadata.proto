@@ -8,6 +8,13 @@ option go_package = "dropboxlike/proto/dbx/v1;dbxv1";
 // Paths are NFC, start with "/" and have no trailing "/"; "/" is the
 // namespace root. See docs/design.md §6.
 service MetadataService {
+  // ListChanges returns journal entries after cursor, oldest first. Each
+  // Change carries the full state of its file after that entry, so
+  // applying them in order is idempotent (design.md §6.1).
+  rpc ListChanges(ListChangesRequest) returns (ListChangesResponse);
+  // GetLatestCursor returns the namespace's latest journal seq. A full
+  // resync takes it before ListFolder, then pulls changes from it.
+  rpc GetLatestCursor(GetLatestCursorRequest) returns (GetLatestCursorResponse);
   // ListFolder streams the live entries under path, sorted by path.
   rpc ListFolder(ListFolderRequest) returns (stream FileEntry);
   // CommitFile creates or modifies a file. It is idempotent: call it again
@@ -128,4 +135,48 @@ message DeleteFileResponse {
   // Journal seq of the delete.
   int64 seq = 2;
   int64 latest_rev = 3;
+}
+
+message ListChangesRequest {
+  int64 ns_id = 1;
+  // Last seq already applied; 0 for none.
+  int64 cursor = 2;
+  // Default and maximum 1000.
+  int32 limit = 3;
+}
+
+message ListChangesResponse {
+  repeated Change changes = 1;
+  // Seq of the last change returned, or the request cursor if none.
+  int64 new_cursor = 2;
+  bool has_more = 3;
+  // The cursor cannot be continued (compacted away, or newer than the
+  // journal): do a full resync. changes is empty.
+  bool reset = 4;
+}
+
+message Change {
+  string file_id = 1;
+  // add | modify | delete | move | restore
+  string op = 2;
+  string path = 3;
+  // For moves.
+  string old_path = 4;
+  // 0 for deletes.
+  int64 rev = 5;
+  // The fields below are empty for folders and deletes.
+  int64 size = 6;
+  repeated BlockRef blocks = 7;
+  bool is_dir = 8;
+  int64 seq = 9;
+  bytes content_hash = 10;
+  int64 client_mtime_unix_ms = 11;
+}
+
+message GetLatestCursorRequest {
+  int64 ns_id = 1;
+}
+
+message GetLatestCursorResponse {
+  int64 cursor = 1;
 }

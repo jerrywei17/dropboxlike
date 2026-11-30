@@ -4,7 +4,7 @@
 
 ## 專案現況
 
-Dropbox-like 多裝置文件同步系統（中型規模：數千～數萬用戶）。M0（開發環境）已完成；**M1（單裝置上傳下載）** 已實作：FastCDC chunker、AuthService（帳密 + JWT / refresh）、MetadataService（CommitFile / CreateFolder / ListFolder / MoveFile / DeleteFile）、BlockService（presigned URL、每 revision 的下載權限檢查）、一次性的客戶端 CLI。下一步是 M2（journal 拉取、通知、watcher、三棵樹 Planner、daemon）。
+Dropbox-like 多裝置文件同步系統（中型規模：數千～數萬用戶）。M0（開發環境）、M1（單裝置上傳下載）已完成；**M2（多裝置同步）** 已實作：`ListChanges` / `GetLatestCursor`、Redis 發布 + notify 角色的 WebSocket、客戶端 SQLite 三棵樹、純函式 Planner（含基本衝突副本、移動、資料夾刪除規則）、fsnotify watcher、`client sync` daemon、大量刪除保護與根目錄消失偵測（design.md §7.8）。下一步是 M3（衝突情境完整 e2e、版本歷史、回收站、`.syncignore` 與選擇性同步）。
 完整設計見 `docs/design.md`，實作前先讀相關章節；設計若需變更，先更新文檔再改程式。
 
 - 溝通與文檔使用繁體中文；程式碼、識別字、commit message 使用英文。
@@ -44,7 +44,7 @@ Dropbox-like 多裝置文件同步系統（中型規模：數千～數萬用戶�
 ## 目錄結構（部分仍為規劃）
 
 ```
-cmd/{server,client,admin}   進入點；server 以子命令啟動不同服務；client 目前是 CLI（M2 改 daemon）
+cmd/{server,client,admin}   進入點；server 以子命令啟動不同服務；client 的 `sync` 是 daemon，其餘是一次性指令
 internal/chunker            FastCDC（min 1MB / avg 4MB / max 16MB）；gear table 與 golden 測試是儲存格式，不可改
 internal/dbxpath            路徑正規化（NFC、path_lower、子樹範圍），伺服器與客戶端共用
 internal/{auth,access}      AuthService、JWT interceptor；namespace 角色檢查
@@ -53,12 +53,13 @@ internal/blockstore         Block Service：缺少的 block、presigned URL、�
 internal/rpcserver          api 角色的 gRPC server 組裝（interceptor、註冊、優雅關閉）
 internal/{clientapi,transfer}  客戶端：連線與 token 更新；整個資料夾上傳 / 下載
 internal/testutil/pgtest    整合測試用：每個測試建立獨立的已 migrate 資料庫
-internal/syncengine         Planner、三棵樹比對、操作佇列
-internal/watcher            fsnotify + 定期全掃描
-internal/localdb            客戶端 SQLite
+internal/syncengine         Planner（純函式）、Schedule、執行器、同步輪次與 daemon 迴圈
+internal/watcher            fsnotify（遞迴加 watch、debounce）；只負責觸發輪次
+internal/localdb            客戶端 SQLite（remote / synced / local_index / meta）
 internal/{config,logging,lifecycle,database}  共用基礎（已建立）
 internal/blobstore          BlobStore 介面 + s3/（已建立）、gcs/（M6）
-internal/{notify,worker}
+internal/notify             Redis 發布、notify 角色的 WebSocket hub；notify/wire 是客戶端共用的訊息格式
+internal/worker
 proto/dbx/v1                protobuf 定義與產生的 Go 程式碼（產生的程式碼有 commit）
 migrations/                 SQL migrations（goose，embed 進 binary）
 test/e2e/                   多客戶端同步情境測試
@@ -84,17 +85,23 @@ make build-client      # 編譯客戶端到 bin/client
 go test ./internal/lifecycle -run TestReadyz   # 跑單一測試
 ```
 
-客戶端（M1 CLI，伺服器 gRPC 在 `localhost:8443`，h2c 明文；密碼可用 `DBX_PASSWORD` 給）：
+客戶端（伺服器 gRPC 在 `localhost:8443`，h2c 明文；notify 在 `ws://localhost:8081`，login 時預設由 `--server` 推得；密碼可用 `DBX_PASSWORD` 給）：
 
 ```sh
 bin/client --config-dir .dev/clientA register --email a@example.com
 bin/client --config-dir .dev/clientA login --email a@example.com --device-name A
-bin/client --config-dir .dev/clientA upload ~/sync-test/A /proj
-bin/client --config-dir .dev/clientB download /proj ~/sync-test/B   # B 也要先 login
-bin/client --config-dir .dev/clientA ls -r /proj
+bin/client --config-dir .dev/clientB login --email a@example.com --device-name B
+bin/client --config-dir .dev/clientA sync ~/sync-test/A      # daemon；--once 同步到穩定後結束
+bin/client --config-dir .dev/clientB sync ~/sync-test/B
+bin/client --config-dir .dev/clientA status                  # 狀態；approve-deletes 放行被暫停的大量刪除
+bin/client --config-dir .dev/clientA upload ~/data /proj     # M1 一次性指令仍可用（download、ls -r）
 ```
 
-整合測試以環境變數開關：`DBX_TEST_S3=1`（MinIO）、`DBX_TEST_DATABASE_URL`（會刪光該資料庫的表，只能指向測試用資料庫）。需要資料庫的新測試用 `pgtest.New(t)`，它會在同一個 server 上建立獨立的資料庫，避免和 migration 測試互刪表。`test/e2e` 兩個變數都要。
+一個 config 目錄只對應一個同步根目錄（記在 `<config-dir>/state.db`）；要換根目錄就換 config 目錄。
+
+整合測試以環境變數開關：`DBX_TEST_S3=1`（MinIO）、`DBX_TEST_DATABASE_URL`（會刪光該資料庫的表，只能指向測試用資料庫）。需要資料庫的新測試用 `pgtest.New(t)`，它會在同一個 server 上建立獨立的資料庫，避免和 migration 測試互刪表。`test/e2e` 兩個變數都要；通知相關測試（`TestNotifyService`、`TestDaemonConvergence`）另需 `DBX_REDIS_URL`（`make test-integration` 會從 `.env` 帶入）。
+
+同步引擎的測試：`internal/syncengine` 的 `TestPlan` 是三方比對的表格測試（新規則先加一列）；`test/e2e` 的 `TestSyncProperty` 是隨機多裝置操作的性質測試，`DBX_PROPERTY_SEEDS=200` 跑更多種子、`DBX_PROPERTY_SEED=k` 重跑失敗的種子（失敗時會印出操作序列與三棵樹）。
 
 ## 不可違反的設計原則
 

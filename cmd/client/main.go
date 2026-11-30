@@ -1,10 +1,12 @@
-// Command client is the desktop client. In M1 it is a one-shot CLI that
-// pushes a folder to the server and downloads one; the sync daemon arrives
-// in M2 (design.md §7).
+// Command client is the desktop client: the sync daemon (design.md §7.8)
+// plus the one-shot commands of M1.
 //
 //	client [--config-dir DIR] register --email E [--server HOST:PORT]
-//	client [--config-dir DIR] login --email E [--server HOST:PORT] [--device-name N]
+//	client [--config-dir DIR] login --email E [--server HOST:PORT] [--notify URL] [--device-name N]
 //	client [--config-dir DIR] whoami
+//	client [--config-dir DIR] sync [--once] LOCAL_DIR
+//	client [--config-dir DIR] status
+//	client [--config-dir DIR] approve-deletes
 //	client [--config-dir DIR] upload LOCAL_DIR [REMOTE_DIR]
 //	client [--config-dir DIR] download REMOTE_DIR LOCAL_DIR
 //	client [--config-dir DIR] ls [-r] [REMOTE_PATH]
@@ -19,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -28,6 +31,11 @@ import (
 	"time"
 
 	"golang.org/x/term"
+
+	"dropboxlike/internal/localdb"
+	"dropboxlike/internal/logging"
+	"dropboxlike/internal/syncengine"
+	"dropboxlike/internal/watcher"
 
 	"dropboxlike/internal/clientapi"
 	"dropboxlike/internal/transfer"
@@ -41,8 +49,12 @@ const usage = `usage: client [--config-dir DIR] <command> [args]
 
 commands:
   register --email E [--server HOST:PORT] [--tls]
-  login --email E [--server HOST:PORT] [--tls] [--device-name NAME]
+  login --email E [--server HOST:PORT] [--tls] [--notify URL] [--device-name NAME]
   whoami
+  sync [--once] LOCAL_DIR             keep LOCAL_DIR in sync with your files
+                                      (--once: until settled, then exit)
+  status                              sync state of this config directory
+  approve-deletes                     allow a paused mass delete
   upload LOCAL_DIR [REMOTE_DIR]       push a folder (default REMOTE_DIR: /)
   download REMOTE_DIR LOCAL_DIR       fetch a folder
   ls [-r] [REMOTE_PATH]
@@ -96,6 +108,12 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return a.login(ctx, rest)
 	case "whoami":
 		return a.whoami(rest)
+	case "sync":
+		return a.sync(ctx, rest)
+	case "status":
+		return a.status(rest)
+	case "approve-deletes":
+		return a.approveDeletes(rest)
 	case "upload":
 		return a.upload(ctx, rest)
 	case "download":
@@ -175,8 +193,12 @@ func (a *app) login(ctx context.Context, args []string) error {
 	host, _ := os.Hostname()
 	device := fs.String("device-name", host, "name of this device, shown in conflict copies")
 	server, useTLS := serverFlags(fs)
+	notifyURL := fs.String("notify", "", "notify service URL (default: ws[s]://SERVER_HOST:8081)")
 	if err := parse(fs, args); err != nil {
 		return err
+	}
+	if *notifyURL == "" {
+		*notifyURL = defaultNotifyURL(*server, *useTLS)
 	}
 	if *email == "" {
 		return usageError("login: --email is required")
@@ -196,13 +218,27 @@ func (a *app) login(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	cred := &clientapi.Credentials{Server: *server, TLS: *useTLS}
+	cred := &clientapi.Credentials{Server: *server, TLS: *useTLS, NotifyURL: *notifyURL, DeviceName: *device}
 	cred.FromToken(resp)
 	if err := clientapi.SaveCredentials(a.configDir, cred); err != nil {
 		return err
 	}
 	fmt.Fprintf(a.stdout, "logged in as user %d, device %s\n", resp.GetUserId(), resp.GetDeviceId())
 	return nil
+}
+
+// defaultNotifyURL assumes the notify role on port 8081 of the API host,
+// as in local development (design.md §12.3).
+func defaultNotifyURL(server string, useTLS bool) string {
+	host, _, err := net.SplitHostPort(server)
+	if err != nil {
+		host = server
+	}
+	scheme := "ws"
+	if useTLS {
+		scheme = "wss"
+	}
+	return scheme + "://" + net.JoinHostPort(host, "8081")
 }
 
 func platform() string {
@@ -381,4 +417,162 @@ func human(n int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+func (a *app) stateDB() (*localdb.DB, error) {
+	if err := os.MkdirAll(a.configDir, 0o700); err != nil {
+		return nil, err
+	}
+	return localdb.Open(filepath.Join(a.configDir, "state.db"))
+}
+
+// sync runs the sync daemon in the foreground (design.md §7.8).
+func (a *app) sync(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
+	once := fs.Bool("once", false, "sync until settled, then exit")
+	logLevel := fs.String("log-level", "info", "debug, info, warn or error")
+	if err := parse(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return usageError("sync: want LOCAL_DIR")
+	}
+	root, err := filepath.Abs(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	if info, err := os.Stat(root); err != nil {
+		return err
+	} else if !info.IsDir() {
+		return fmt.Errorf("%s is not a folder", root)
+	}
+	log, err := logging.New(a.stderr, "text", *logLevel)
+	if err != nil {
+		return usageError(err.Error())
+	}
+	sess, conn, err := clientapi.Connect(a.configDir)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	db, err := a.stateDB()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	cred := sess.Credentials()
+	device := cred.DeviceName
+	if device == "" {
+		device, _ = os.Hostname()
+	}
+	eng := &syncengine.Engine{
+		Root: root, DB: db, Meta: dbxv1.NewMetadataServiceClient(conn), Blocks: dbxv1.NewBlockServiceClient(conn),
+		HTTP: transfer.NewHTTPClient(), NS: cred.RootNSID, Device: device, Log: log,
+	}
+	if err := eng.Prepare(); err != nil {
+		return err
+	}
+
+	if *once {
+		for round := 0; round < 100; round++ {
+			res, err := eng.Cycle(ctx)
+			if err != nil {
+				return err
+			}
+			a.reportRound(res)
+			if res.Settled() {
+				fmt.Fprintln(a.stdout, "up to date")
+				return nil
+			}
+			if res.Done == 0 && !res.Busy {
+				return errors.New("sync did not settle; see the log above")
+			}
+			if res.Busy {
+				time.Sleep(time.Second)
+			}
+		}
+		return errors.New("sync did not settle after 100 rounds")
+	}
+
+	wake := syncengine.NewWaker()
+	w, err := watcher.New(root, log)
+	if err != nil {
+		return fmt.Errorf("watch %s: %w", root, err)
+	}
+	defer w.Close()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() { _ = w.Run(ctx, wake.Wake) }()
+	go syncengine.FollowNotifications(ctx, sess, db, cred.RootNSID, wake, log)
+
+	fmt.Fprintf(a.stdout, "syncing %s (Ctrl-C to stop)\n", root)
+	idle := false
+	return eng.Run(ctx, wake, func(res syncengine.Result, err error) {
+		if err != nil {
+			return
+		}
+		a.reportRound(res)
+		if res.Settled() && !idle {
+			log.Info("up to date")
+		}
+		idle = res.Settled()
+	})
+}
+
+func (a *app) reportRound(res syncengine.Result) {
+	if res.DeletesPaused > 0 {
+		fmt.Fprintf(a.stderr, "  %d deletes paused (mass-delete protection); run `client approve-deletes` to allow them\n", res.DeletesPaused)
+	}
+	if res.Skipped > 0 {
+		fmt.Fprintf(a.stderr, "  %d local entries cannot be synced (symlinks, special files, invalid or case-clashing names)\n", res.Skipped)
+	}
+}
+
+func (a *app) status(args []string) error {
+	if len(args) != 0 {
+		return usageError("status takes no arguments")
+	}
+	db, err := a.stateDB()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	st, err := syncengine.Status(db)
+	if err != nil {
+		return err
+	}
+	if st[localdb.KeySyncRoot] == "" {
+		fmt.Fprintln(a.stdout, "not syncing yet: run `client sync LOCAL_DIR`")
+		return nil
+	}
+	fmt.Fprintf(a.stdout, "sync root:      %s\nnamespace:      %s\ncursor:         %s\nsynced entries: %s\n",
+		st[localdb.KeySyncRoot], st[localdb.KeyNS], st[localdb.KeyCursor], st["synced_entries"])
+	if p := st[localdb.KeyPendingDeletes]; p != "" {
+		fmt.Fprintf(a.stdout, "paused deletes: %s (run `client approve-deletes`)\n", p)
+	}
+	return nil
+}
+
+func (a *app) approveDeletes(args []string) error {
+	if len(args) != 0 {
+		return usageError("approve-deletes takes no arguments")
+	}
+	db, err := a.stateDB()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	n, ok, err := db.GetInt(localdb.KeyPendingDeletes)
+	if err != nil {
+		return err
+	}
+	if !ok || n == 0 {
+		fmt.Fprintln(a.stdout, "no paused deletes")
+		return nil
+	}
+	if err := db.SetInt(localdb.KeyApprovedDeletes, n); err != nil {
+		return err
+	}
+	fmt.Fprintf(a.stdout, "approved %d deletes; the running sync applies them on its next round\n", n)
+	return nil
 }
