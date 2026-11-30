@@ -732,13 +732,15 @@ stateDiagram-v2
 
    ```go
    type BlobStore interface {
-       PresignPut(ctx context.Context, key string, size int64, sha256 []byte, ttl time.Duration) (string, error)
-       PresignGet(ctx context.Context, key string, ttl time.Duration) (string, error)
+       PresignPut(ctx context.Context, key string, size int64, sha256 []byte, ttl time.Duration) (PresignedRequest, error)
+       PresignGet(ctx context.Context, key string, ttl time.Duration) (PresignedRequest, error)
        Stat(ctx context.Context, key string) (BlobInfo, error)
        Delete(ctx context.Context, key string) error
        List(ctx context.Context, prefix string, fn func(BlobInfo) error) error
    }
    ```
+
+   `PresignedRequest` 包含 method、URL 與**必須原樣送出的 header**：PUT 把 `Content-Length` 與 `x-amz-checksum-sha256` 納入簽章，物件儲存會拒絕大小或內容不符的上傳，所以 Block Service 回給客戶端的上傳資訊必須連同這些 header 一起傳回。介面定義在 `internal/blobstore`。
 
    實作兩個：`s3`（minio-go，本地 MinIO 用）與 `gcs`（`cloud.google.com/go/storage`，V4 signed URL），以 `DBX_BLOB_BACKEND` 切換。
    不採用 GCS 的 S3 相容模式，因為它需要 HMAC 金鑰，與 Workload Identity 無金鑰的做法衝突。
@@ -756,7 +758,7 @@ stateDiagram-v2
 
 ### 12.3 本地開發環境
 
-`deploy/compose.yaml` 大致結構：
+`deploy/compose.yaml` 大致結構（實際檔案為準）：
 
 ```yaml
 services:
@@ -769,14 +771,11 @@ services:
   redis:
     image: redis:7
     ports: ["6379:6379"]
-  minio:
-    image: minio/minio
-    command: server /data --console-address :9001
+  minio:                 # 官方 image 已停止發佈，改用 Bitnami 凍結的 legacy 版（固定版本）
+    image: bitnamilegacy/minio:2025.7.23-debian-12-r5
+    environment: { MINIO_DEFAULT_BUCKETS: dbx-blocks }   # 啟動時建立 bucket
     ports: ["9000:9000", "9001:9001"]
-    volumes: [miniodata:/data]
-  minio-init:            # 建立 bucket 後結束
-    image: minio/mc
-    depends_on: [minio]
+    volumes: [miniodata:/bitnami/minio/data]
   migrate:               # 跑完 migration 後結束
     build: { context: .., dockerfile: Dockerfile }
     command: ["migrate", "up"]
@@ -883,10 +882,17 @@ flowchart LR
 | `DBX_BLOB_BUCKET` | `dbx-blocks` | `dbx-<env>-blocks` |
 | `DBX_BLOB_ENDPOINT` | `http://minio:9000` | （不需要） |
 | `DBX_BLOB_PUBLIC_ENDPOINT` | `http://localhost:9000` | （不需要） |
-| `DBX_BLOB_ACCESS_KEY` / `DBX_BLOB_SECRET_KEY` | `.env` | （不需要，使用 Workload Identity） |
+| `DBX_BLOB_REGION` | `us-east-1` | （不需要） |
+| `DBX_BLOB_ACCESS_KEY` / `DBX_BLOB_SECRET_KEY` | `.env`（同時作為 MinIO root 帳密） | （不需要，使用 Workload Identity） |
 | `DBX_JWT_SIGNING_KEY` | `.env` | Secret Manager |
 | `DBX_OTEL_ENDPOINT` | `otel-collector:4317`（obs profile） | 叢集內 OTel Collector |
-| `DBX_LOG_FORMAT` | `text` | `json` |
+| `DBX_LOG_FORMAT` | `text` | `json`（預設） |
+| `DBX_LOG_LEVEL` | `info` | `info` |
+| `DBX_HTTP_ADDR` | 依角色：api `:8080`、notify `:8081`、worker `:8082` | 同左 |
+| `DBX_SHUTDOWN_DRAIN` | `0s` | `5s`（SIGTERM 後先讓 `/readyz` 失敗、繼續服務，等負載平衡器摘除） |
+| `DBX_SHUTDOWN_TIMEOUT` | `25s` | `25s`（需小於 `terminationGracePeriodSeconds` 減掉 drain） |
+
+`.env.example` 的 host 位址是給「服務在 host 上執行」用的（`localhost`）；`make up` 啟動的容器在 `deploy/compose.yaml` 中覆寫成容器內位址（`postgres`、`redis`、`minio`），但 `DBX_BLOB_PUBLIC_ENDPOINT` 仍是 `http://localhost:9000`。
 
 ---
 
@@ -901,18 +907,23 @@ dropboxlike/
 │   ├── client/            # 桌面 daemon
 │   └── admin/             # 營運 CLI（對帳、修復、查詢）
 ├── internal/
+│   ├── config/            # 讀取 DBX_* 環境變數
+│   ├── logging/           # slog（JSON 時等級欄位為 severity）
+│   ├── lifecycle/         # /healthz、/readyz、SIGTERM 優雅關閉
+│   ├── database/          # pgx 連線池、執行 migration
+│   ├── blobstore/         # BlobStore 介面；s3/（MinIO）、gcs/（M6）
 │   ├── chunker/           # FastCDC 實作
 │   ├── hashing/
 │   ├── syncengine/        # Planner、三棵樹比對、操作佇列
 │   ├── watcher/           # fsnotify 封裝 + 定期掃描
 │   ├── localdb/           # 客戶端 SQLite 存取
 │   ├── metadata/          # Metadata Service
-│   ├── blockstore/        # Block Service + S3 抽象
+│   ├── blockstore/        # Block Service
 │   ├── notify/            # Notification Service
 │   ├── auth/
 │   └── worker/            # GC、版本清理
 ├── proto/                 # protobuf 定義
-├── migrations/            # SQL migrations（goose 或 golang-migrate）
+├── migrations/            # SQL migrations（goose，嵌入 server binary）
 ├── web/                   # Web 前端
 ├── deploy/
 │   ├── compose.yaml       # 本地開發（§12.3）

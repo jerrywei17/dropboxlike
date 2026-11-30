@@ -1,0 +1,8 @@
+# Local secrets and settings (copy .env.example to .env)
+.env
+
+# Local client state for multi-instance testing (go run ./cmd/client --config-dir .dev/...)
+.dev/
+
+# Build output
+/bin/

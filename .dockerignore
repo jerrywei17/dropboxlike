@@ -1,0 +1,8 @@
+.git
+.github
+.env
+.dev
+bin
+docs
+deploy
+**/*_test.go

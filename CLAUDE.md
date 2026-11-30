@@ -4,7 +4,7 @@
 
 ## 專案現況
 
-Dropbox-like 多裝置文件同步系統（中型規模：數千～數萬用戶）。**目前只有設計文檔，尚無程式碼。**
+Dropbox-like 多裝置文件同步系統（中型規模：數千～數萬用戶）。目前在里程碑 **M0（開發環境）**：伺服器骨架（設定、日誌、健康檢查、優雅關閉）、`BlobStore` s3 實作、migration 與初始 schema 已完成；業務功能從 M1 開始。
 完整設計見 `docs/design.md`，實作前先讀相關章節；設計若需變更，先更新文檔再改程式。
 
 - 溝通與文檔使用繁體中文；程式碼、識別字、commit message 使用英文。
@@ -41,7 +41,7 @@ Dropbox-like 多裝置文件同步系統（中型規模：數千～數萬用戶�
 
 **WSL 注意**：repo 在 WSL 的 Linux 檔案系統（`~/project/dropboxlike`）。同步測試資料夾也要放在 Linux 檔案系統（如 `~/sync-test/`），不要放在 `/mnt/c`，因為 inotify 收不到 Windows 端對 `/mnt/c` 的修改。
 
-## 規劃中的目錄結構
+## 目錄結構（部分仍為規劃）
 
 ```
 cmd/{server,client,admin}   進入點；server 以子命令啟動不同服務
@@ -49,9 +49,11 @@ internal/chunker            FastCDC（min 1MB / avg 4MB / max 16MB）
 internal/syncengine         Planner、三棵樹比對、操作佇列
 internal/watcher            fsnotify + 定期全掃描
 internal/localdb            客戶端 SQLite
+internal/{config,logging,lifecycle,database}  共用基礎（已建立）
+internal/blobstore          BlobStore 介面 + s3/（已建立）、gcs/（M6）
 internal/{metadata,blockstore,notify,auth,worker}
 proto/                      protobuf 定義
-migrations/                 SQL migrations
+migrations/                 SQL migrations（goose，embed 進 binary）
 test/e2e/                   多客戶端同步情境測試
 deploy/compose.yaml         本地開發環境
 deploy/k8s/{base,overlays}  Kustomize manifests
@@ -61,7 +63,19 @@ Dockerfile                  伺服器 image（distroless、非 root）
 
 ## 常用指令
 
-尚未建立（屬於里程碑 M0）。規劃中的指令：`make deps`（只起 DB / Redis / MinIO，服務用 `go run` 在 host 執行）、`make up`（全部在容器內執行）、`make down`、`make test`、`make migrate`。實際建立後請更新這一節。
+Go 裝在 `~/.local/go`（PATH 設定在 `~/.zshrc`）。`make help` 列出所有目標；第一次執行會自動從 `.env.example` 複製出 `.env`。
+
+```sh
+make deps              # 起 postgres / redis / minio、建 bucket、跑 migration（服務在 host 跑）
+make run-api           # host 上跑 api（:8080）；另有 run-notify（:8081）、run-worker（:8082）
+make up                # 全部在容器內（含 api / notify / worker）；make down 停止，make clean 連資料一起刪
+make test              # 單元測試（不需外部服務）
+make test-integration  # 加上 MinIO / PostgreSQL 整合測試（需先 make deps；migration 測試用 dbx_test 資料庫）
+make migrate           # host 上執行 migration
+go test ./internal/lifecycle -run TestReadyz   # 跑單一測試
+```
+
+整合測試以環境變數開關：`DBX_TEST_S3=1`（MinIO）、`DBX_TEST_DATABASE_URL`（會刪光該資料庫的表，只能指向測試用資料庫）。
 
 ## 不可違反的設計原則
 

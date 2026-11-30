@@ -1,0 +1,86 @@
+package config
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func env(m map[string]string) func(string) (string, bool) {
+	return func(k string) (string, bool) {
+		v, ok := m[k]
+		return v, ok
+	}
+}
+
+func TestDefaults(t *testing.T) {
+	c, err := LoadFrom(env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.HTTPAddr != ":8080" || c.LogFormat != "json" || c.LogLevel != "info" {
+		t.Errorf("unexpected defaults: %+v", c)
+	}
+	if c.ShutdownTimeout != 25*time.Second || c.ShutdownDrain != 0 {
+		t.Errorf("unexpected shutdown defaults: drain=%v timeout=%v", c.ShutdownDrain, c.ShutdownTimeout)
+	}
+	if c.Blob.Backend != "s3" || c.Blob.Region != "us-east-1" {
+		t.Errorf("unexpected blob defaults: %+v", c.Blob)
+	}
+}
+
+func TestPublicEndpointFallsBackToEndpoint(t *testing.T) {
+	c, err := LoadFrom(env(map[string]string{"DBX_BLOB_ENDPOINT": "http://minio:9000"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Blob.PublicEndpoint != "http://minio:9000" {
+		t.Errorf("PublicEndpoint = %q", c.Blob.PublicEndpoint)
+	}
+
+	c, err = LoadFrom(env(map[string]string{
+		"DBX_BLOB_ENDPOINT":        "http://minio:9000",
+		"DBX_BLOB_PUBLIC_ENDPOINT": "http://localhost:9000",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Blob.PublicEndpoint != "http://localhost:9000" {
+		t.Errorf("PublicEndpoint = %q", c.Blob.PublicEndpoint)
+	}
+}
+
+func TestInvalidValues(t *testing.T) {
+	for _, m := range []map[string]string{
+		{"DBX_LOG_FORMAT": "xml"},
+		{"DBX_SHUTDOWN_TIMEOUT": "soon"},
+		{"DBX_SHUTDOWN_DRAIN": "-1s"},
+	} {
+		if _, err := LoadFrom(env(m)); err == nil {
+			t.Errorf("LoadFrom(%v): want error", m)
+		}
+	}
+}
+
+func TestRequireBlob(t *testing.T) {
+	c, _ := LoadFrom(env(nil))
+	err := c.RequireBlob()
+	if err == nil {
+		t.Fatal("want error for empty blob config")
+	}
+	for _, k := range []string{"DBX_BLOB_BUCKET", "DBX_BLOB_ENDPOINT", "DBX_BLOB_ACCESS_KEY", "DBX_BLOB_SECRET_KEY"} {
+		if !strings.Contains(err.Error(), k) {
+			t.Errorf("error %q does not mention %s", err, k)
+		}
+	}
+
+	c, _ = LoadFrom(env(map[string]string{
+		"DBX_BLOB_BUCKET":     "b",
+		"DBX_BLOB_ENDPOINT":   "http://minio:9000",
+		"DBX_BLOB_ACCESS_KEY": "a",
+		"DBX_BLOB_SECRET_KEY": "s",
+	}))
+	if err := c.RequireBlob(); err != nil {
+		t.Errorf("RequireBlob: %v", err)
+	}
+}
