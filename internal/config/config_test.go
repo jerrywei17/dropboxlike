@@ -24,6 +24,9 @@ func TestDefaults(t *testing.T) {
 	if c.ShutdownTimeout != 25*time.Second || c.ShutdownDrain != 0 {
 		t.Errorf("unexpected shutdown defaults: drain=%v timeout=%v", c.ShutdownDrain, c.ShutdownTimeout)
 	}
+	if c.GRPCAddr != ":8443" || c.DefaultQuotaBytes != 1<<40 {
+		t.Errorf("unexpected grpc/quota defaults: %q %d", c.GRPCAddr, c.DefaultQuotaBytes)
+	}
 	if c.Blob.Backend != "s3" || c.Blob.Region != "us-east-1" {
 		t.Errorf("unexpected blob defaults: %+v", c.Blob)
 	}
@@ -55,6 +58,8 @@ func TestInvalidValues(t *testing.T) {
 		{"DBX_LOG_FORMAT": "xml"},
 		{"DBX_SHUTDOWN_TIMEOUT": "soon"},
 		{"DBX_SHUTDOWN_DRAIN": "-1s"},
+		{"DBX_DEFAULT_QUOTA_BYTES": "1TB"},
+		{"DBX_DEFAULT_QUOTA_BYTES": "0"},
 	} {
 		if _, err := LoadFrom(env(m)); err == nil {
 			t.Errorf("LoadFrom(%v): want error", m)
@@ -82,5 +87,16 @@ func TestRequireBlob(t *testing.T) {
 	}))
 	if err := c.RequireBlob(); err != nil {
 		t.Errorf("RequireBlob: %v", err)
+	}
+}
+
+func TestRequireJWT(t *testing.T) {
+	c, _ := LoadFrom(env(map[string]string{"DBX_JWT_SIGNING_KEY": "short"}))
+	if c.RequireJWT() == nil {
+		t.Error("short key accepted")
+	}
+	c, _ = LoadFrom(env(map[string]string{"DBX_JWT_SIGNING_KEY": "0123456789abcdef"}))
+	if err := c.RequireJWT(); err != nil {
+		t.Error(err)
 	}
 }

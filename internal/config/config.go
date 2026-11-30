@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -24,6 +25,11 @@ type Config struct {
 
 	// HTTPAddr serves /healthz, /readyz and (later) REST for the role.
 	HTTPAddr string
+	// GRPCAddr serves the gRPC API (api role only). Plaintext h2c: TLS is
+	// terminated by the environment's load balancer.
+	GRPCAddr string
+	// DefaultQuotaBytes is the quota given to newly registered users.
+	DefaultQuotaBytes int64
 	// ShutdownDrain is how long to keep serving after SIGTERM while /readyz
 	// already reports not-ready, so the load balancer stops routing to us.
 	ShutdownDrain time.Duration
@@ -86,6 +92,11 @@ func LoadFrom(lookup func(string) (string, bool)) (*Config, error) {
 		return nil, err
 	}
 
+	quota, err := strconv.ParseInt(get("DBX_DEFAULT_QUOTA_BYTES", "1099511627776"), 10, 64)
+	if err != nil || quota <= 0 {
+		return nil, fmt.Errorf("DBX_DEFAULT_QUOTA_BYTES: want a positive number of bytes")
+	}
+
 	c := &Config{
 		DatabaseURL: get("DBX_DATABASE_URL", ""),
 		RedisURL:    get("DBX_REDIS_URL", ""),
@@ -98,13 +109,15 @@ func LoadFrom(lookup func(string) (string, bool)) (*Config, error) {
 			AccessKey:      get("DBX_BLOB_ACCESS_KEY", ""),
 			SecretKey:      get("DBX_BLOB_SECRET_KEY", ""),
 		},
-		JWTSigningKey:   get("DBX_JWT_SIGNING_KEY", ""),
-		HTTPAddr:        get("DBX_HTTP_ADDR", ":8080"),
-		ShutdownDrain:   drain,
-		ShutdownTimeout: timeout,
-		LogFormat:       strings.ToLower(get("DBX_LOG_FORMAT", "json")),
-		LogLevel:        strings.ToLower(get("DBX_LOG_LEVEL", "info")),
-		OTelEndpoint:    get("DBX_OTEL_ENDPOINT", ""),
+		JWTSigningKey:     get("DBX_JWT_SIGNING_KEY", ""),
+		HTTPAddr:          get("DBX_HTTP_ADDR", ":8080"),
+		GRPCAddr:          get("DBX_GRPC_ADDR", ":8443"),
+		DefaultQuotaBytes: quota,
+		ShutdownDrain:     drain,
+		ShutdownTimeout:   timeout,
+		LogFormat:         strings.ToLower(get("DBX_LOG_FORMAT", "json")),
+		LogLevel:          strings.ToLower(get("DBX_LOG_LEVEL", "info")),
+		OTelEndpoint:      get("DBX_OTEL_ENDPOINT", ""),
 	}
 
 	switch c.LogFormat {
@@ -130,6 +143,14 @@ func (c *Config) RequireDatabase() error {
 func (c *Config) RequireRedis() error {
 	if c.RedisURL == "" {
 		return errors.New("DBX_REDIS_URL is required")
+	}
+	return nil
+}
+
+// RequireJWT reports an error if the access-token signing key is unusable.
+func (c *Config) RequireJWT() error {
+	if len(c.JWTSigningKey) < 16 {
+		return errors.New("DBX_JWT_SIGNING_KEY is required and must be at least 16 bytes")
 	}
 	return nil
 }

@@ -2,8 +2,8 @@
 
 | 項目 | 內容 |
 |------|------|
-| 狀態 | 草稿 v0.1 |
-| 日期 | 2026-11-30 |
+| 狀態 | 草稿 v0.2（M1 決定事項已併入） |
+| 日期 | 2026-12-01 |
 | 目標規模 | 中型多用戶（數千～數萬用戶，可水平擴展） |
 | 技術棧 | Go（伺服器與客戶端）、PostgreSQL、Redis、S3 相容物件儲存 |
 
@@ -195,14 +195,15 @@ flowchart LR
 - **每用戶去重**：去重範圍限定在同一用戶（block 的擁有者 = 上傳者）。同一用戶的相同內容只存一份；不同用戶即使內容相同也各存一份。`blocks` 以 `(user_id, hash)` 為主鍵，`refcount` 記錄被多少 revision 引用。
 - 每個 revision 記錄 `block_owner_id`（提交該版本的用戶），其 blocklist 中的 hash 一律解讀為該用戶的 block。分享資料夾中，成員 B 修改檔案時只能沿用 B 自己已有的 block，缺少的由 B 上傳；其他成員下載時依 `block_owner_id` 取得 block。`RestoreRevision` 沿用被還原版本的 `block_owner_id`。
 - 上傳前客戶端呼叫 `CommitFile`，伺服器回傳缺少的 block，客戶端只上傳那些。
-- 伺服器在客戶端回報上傳完成後，**重新計算 hash 驗證**（由 Block Service 抽樣或全量驗證，防止客戶端謊報 hash 污染分享資料夾中其他成員看到的檔案）。
+- **內容必須符合 hash**（防止客戶端謊報 hash 污染分享資料夾中其他成員看到的檔案）：presigned PUT 把 `x-amz-checksum-sha256 = block hash` 與 `Content-Length` 納入簽章，物件儲存會拒絕內容不符的上傳，因此物件存在即代表內容已驗證，伺服器不需再下載重算。這個做法要求物件內容就是 block 原文（見 §4.3）。
+- 伺服器不靠客戶端「回報上傳完成」：第二次 `CommitFile` 時，對 `blocks` 表中還沒有的 hash 以 `Stat` 確認物件存在且大小正確，再補一列 `pending`。
 
 > 為什麼不用全域去重：全域去重存在隱私側通道（可透過「是否需要上傳」推測某內容是否已存在於系統中）。每用戶去重讓「需要上傳哪些 block」只反映用戶自己的資料，代價是儲存成本約 +20%。見 [§14](#14-風險與待決問題) R2。
 
 ### 4.3 壓縮與加密
 
-- 傳輸與儲存前用 **zstd**（level 3）壓縮；若壓縮後體積 > 原始的 95%（如已壓縮的 jpg/mp4/zip）則存原始內容，以 header flag 標示。
-- Hash 以**壓縮前**內容計算，確保去重不受壓縮設定影響。
+- **M1 起先存原始內容，不壓縮**（已決定）。理由：壓縮後物件內容不再等於 block 原文，presigned PUT 的 checksum 只能驗證壓縮後的位元組，「內容 == block hash」就得由伺服器另外下載、解壓、重算，還要多一個「已驗證」狀態擋住 commit。原始內容則讓物件儲存免費做完全量驗證（§4.2）。`blocks.stored_size` 目前等於 `size`。
+- 之後若要加壓縮（zstd level 3、壓縮後 > 原始 95% 則存原文），需另外設計：`blocks` 增加 stored hash 與驗證狀態、背景驗證 worker、上傳協定回報壓縮後大小與 hash。Hash（block ID）仍以**壓縮前**內容計算，去重不受影響。
 - 靜態加密使用物件儲存的伺服器端加密（GCS 預設加密，需要時改用 CMEK）。
 
 ---
@@ -245,6 +246,18 @@ CREATE TABLE devices (
     revoked_at     TIMESTAMPTZ
 );
 
+-- refresh token 只存 SHA-256；使用時輪換（舊的標記 rotated），
+-- 若已輪換的 token 再被使用，視為外洩，撤銷該裝置全部 token
+CREATE TABLE refresh_tokens (
+    token_hash     BYTEA PRIMARY KEY,
+    user_id        BIGINT NOT NULL REFERENCES users,
+    device_id      UUID NOT NULL REFERENCES devices,
+    expires_at     TIMESTAMPTZ NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    rotated_at     TIMESTAMPTZ,
+    revoked_at     TIMESTAMPTZ
+);
+
 CREATE TABLE namespaces (
     ns_id          BIGSERIAL PRIMARY KEY,
     kind           TEXT NOT NULL,          -- 'root' | 'shared'
@@ -276,6 +289,10 @@ CREATE TABLE files (
 CREATE UNIQUE INDEX files_live_path
     ON files (ns_id, path_lower) WHERE NOT is_deleted;
 
+-- 子樹查詢用位元組序範圍：/a/b 的子孫 = [ '/a/b/', '/a/b0' )（'0' 緊接在 '/' 之後）
+CREATE INDEX files_live_path_c
+    ON files (ns_id, path_lower COLLATE "C") WHERE NOT is_deleted;
+
 CREATE TABLE file_revisions (
     ns_id          BIGINT NOT NULL,
     file_id        UUID NOT NULL,
@@ -283,6 +300,7 @@ CREATE TABLE file_revisions (
     size           BIGINT NOT NULL,
     content_hash   BYTEA NOT NULL,         -- 整檔 hash（blocklist hash 的 hash）
     blocklist      BYTEA[] NOT NULL,
+    block_sizes    INTEGER[] NOT NULL,     -- 與 blocklist 一一對應，下載時用來算 offset
     block_owner_id BIGINT NOT NULL,        -- blocklist 所屬的去重範圍（提交者 user_id）
     client_mtime   TIMESTAMPTZ,            -- 僅供顯示，不用於排序
     device_id      UUID,
@@ -320,6 +338,10 @@ CREATE TABLE blocks (
 - **`file_id` 與路徑分離**：改名 / 移動只更新 `path`，不重傳內容，且版本歷史跟著檔案走。
 - **`rev` 直接使用 journal seq**：天然單調遞增、在 namespace 內唯一，省一個序號產生器。
 - **journal seq 的產生**：在同一個 transaction 內 `UPDATE namespaces SET next_seq = next_seq + 1 ... RETURNING`，以行鎖保證單一 namespace 內的序列化。同一 namespace 的寫入因此是串行的——對個人 namespace 完全足夠；超大分享 namespace 是已知限制（見 §14）。
+- **路徑格式**：以 `/` 開頭、不以 `/` 結尾，root 以 `/` 表示但本身沒有 `files` 列。`path` 為 NFC；`path_lower` = `strings.ToLower(NFC(path))`。不接受空的路徑元件、`.`、`..`、NUL；單一元件 ≤ 255 bytes，整條路徑 ≤ 4096 bytes。
+- **父資料夾必須存在**：新增檔案 / 資料夾 / 移動目標的父路徑必須是 root 或存在中的資料夾，伺服器不自動建立祖先。
+- **資料夾的 `latest_rev`** 是最後一次建立 / 移動它的 journal seq，資料夾沒有 `file_revisions`。**檔案移動**會新增一個沿用原 blocklist 的 revision（rev = 該次 seq，refcount 隨之 +1），讓 `latest_rev` 永遠指向一筆 revision，`parent_rev` 也能擋住並行的移動。移動資料夾時子孫只改路徑，不改 rev。
+- **配額**：`used_bytes` 計算 namespace owner 所有存在中檔案最新版本的大小（新增 +size、修改 +新−舊、刪除 −size）；歷史版本暫不計入。
 - **分區**：三張大表以 `ns_id` hash 分區（初期 64 個分區），同一 namespace 的資料落在同一分區，查詢永遠帶 `ns_id`。正式環境使用 Cloud SQL，不支援 Citus；超過單一實例容量時，改用 AlloyDB 或在應用層依 `ns_id` 分片（見 §12.5）。所有查詢都帶 `ns_id`，正是為了保留分片的空間。
 - **Journal 保留**：journal 會被壓實（compaction）。對超過 90 天的 journal，同一 `file_id` 只保留最後一筆。cursor 落後太多（早於壓實點）的客戶端要做一次完整重新列舉（full resync）。
 
@@ -362,8 +384,8 @@ sequenceDiagram
     participant S as 物件儲存
 
     C->>C: FastCDC 分塊、計算 hash
-    C->>M: CommitFile(ns, path, parent_rev, blocklist, size)
-    M->>BS: 查詢該用戶的 block 中，blocklist 缺少哪些
+    C->>M: CommitFile(ns, path, parent_rev, blocks[hash,size], size)
+    M->>BS: 查詢該用戶的 block 中，blocklist 缺少哪些（表中沒有的再 Stat 物件確認）
     M-->>C: NEED_BLOCKS {missing:[h3,h7], upload_urls:[...]}
     par 並行上傳
         C->>S: PUT h3 (presigned URL)
@@ -376,7 +398,9 @@ sequenceDiagram
 ```
 
 - **兩階段 commit 是冪等的**：第二次 commit 參數與第一次完全相同；若 block 仍缺，伺服器會再次回傳 `NEED_BLOCKS`。
-- presigned URL 綁定該 block 的 hash 與 Content-Length，有效期 15 分鐘。
+- presigned URL 綁定該 block 的 hash 與 Content-Length，有效期 15 分鐘。一次最多回 1,000 個上傳 URL；客戶端傳完後再 commit，伺服器回下一批，直到不缺為止（URL 過期也是重新 commit 取得新的）。
+- 每個 block 必須帶大小（簽 Content-Length 用），伺服器檢查 1 B ≤ size ≤ 16 MB 且總和等於檔案大小。空檔案的 blocklist 為空。
+- `content_hash` = SHA-256(依序串接的 block hash)。
 - 大檔案的 block 可分批 commit：客戶端先上傳所有 block，最後一次 commit；中途斷線，已上傳的 block 仍在（狀態 `pending`），續傳時伺服器只回剩下缺的。
 
 ### 6.3 下載流程
@@ -397,6 +421,7 @@ sequenceDiagram
 | `parent_rev == latest_rev` | 接受 | 完成 |
 | `parent_rev != latest_rev`（他人已修改） | 回 `CONFLICT {latest_rev}` | 先下載伺服器版本到原路徑，把本地版本以衝突副本名稱重新提交為新檔案 |
 | 兩邊內容 hash 相同 | 接受（視為無變更，不產生新 rev） | 完成 |
+| 新檔案（無 `file_id`）但路徑上已有內容相同的檔案 | 回 OK 與既有的 `file_id` / rev（讓重送冪等） | 完成 |
 | 本地修改 vs 遠端刪除 | 回 `CONFLICT {deleted}` | 修改勝出：以新檔案重新上傳到原路徑 |
 | 本地刪除 vs 遠端修改 | 回 `CONFLICT` | 修改勝出：放棄刪除，下載遠端版本 |
 | 兩邊都新增同路徑 | 唯一索引衝突 → `CONFLICT` | 後到者成為衝突副本 |
@@ -417,19 +442,47 @@ sequenceDiagram
 
 客戶端使用 **gRPC**（HTTP/2、protobuf、雙向串流）；Web 前端使用 **REST/JSON**（由 gateway 以 grpc-gateway 轉換）。
 
+實際定義以 `proto/dbx/v1/*.proto` 為準，以下為摘要。路徑一律 NFC、以 `/` 開頭；錯誤以 gRPC status 回報（`InvalidArgument`、`NotFound`、`PermissionDenied`、`FailedPrecondition`、`Unauthenticated`），只有同步流程要處理的結果（`NEED_BLOCKS`、`CONFLICT`、`QUOTA_EXCEEDED`）放在回應的 status 欄位。
+
 ```protobuf
-service MetadataService {
-  rpc ListChanges(ListChangesRequest) returns (ListChangesResponse);
+service AuthService {   // 不需 access token
+  rpc Register(RegisterRequest) returns (RegisterResponse);  // email + password → user_id
+  rpc Login(LoginRequest)       returns (TokenResponse);     // email + password + 裝置名稱 / 平台 → 建立 device
+  rpc Refresh(RefreshRequest)   returns (TokenResponse);     // 輪換 refresh token
+}
+message TokenResponse {
+  string access_token  = 1;  // JWT (HS256)，15 分鐘
+  string refresh_token = 2;  // 不透明隨機字串，90 天
+  int64  access_expires_unix = 3;
+  int64  user_id    = 4;
+  int64  root_ns_id = 5;
+  string device_id  = 6;
+}
+
+service MetadataService {   // 其餘服務都要 `authorization: Bearer <access_token>`
+  rpc ListChanges(ListChangesRequest) returns (ListChangesResponse);   // M2
   rpc ListFolder(ListFolderRequest)   returns (stream FileEntry);      // 首次同步 / full resync
   rpc CommitFile(CommitFileRequest)   returns (CommitFileResponse);
+  rpc CreateFolder(CreateFolderRequest) returns (CreateFolderResponse); // 已存在同名資料夾時冪等回傳
   rpc MoveFile(MoveFileRequest)       returns (MoveFileResponse);
-  rpc DeleteFile(DeleteFileRequest)   returns (DeleteFileResponse);
-  rpc ListRevisions(ListRevisionsRequest) returns (ListRevisionsResponse);
-  rpc RestoreRevision(RestoreRevisionRequest) returns (CommitFileResponse);
+  rpc DeleteFile(DeleteFileRequest)   returns (DeleteFileResponse);    // 資料夾會連同子孫一起刪
+  rpc ListRevisions(ListRevisionsRequest) returns (ListRevisionsResponse);       // M3
+  rpc RestoreRevision(RestoreRevisionRequest) returns (CommitFileResponse);      // M3
 }
 
 service BlockService {
-  rpc GetBlockURLs(GetBlockURLsRequest) returns (GetBlockURLsResponse); // 下載用 presigned URL
+  // 下載用 presigned URL。必須指定 (ns_id, file_id, rev)，伺服器確認呼叫者可讀該
+  // namespace、且這些 hash 都在該 revision 的 blocklist 中，再以 block_owner_id 簽 URL。
+  rpc GetBlockURLs(GetBlockURLsRequest) returns (GetBlockURLsResponse);
+}
+
+message BlockRef { bytes hash = 1; int64 size = 2; }
+
+message ListFolderRequest { int64 ns_id = 1; string path = 2; bool recursive = 3; }
+message FileEntry {
+  string file_id = 1; string path = 2; bool is_dir = 3; int64 rev = 4;
+  int64  size = 5; repeated BlockRef blocks = 6; bytes content_hash = 7;
+  int64  client_mtime_unix_ms = 8;
 }
 
 message ListChangesRequest {
@@ -450,17 +503,17 @@ message Change {
   string old_path = 4;
   int64  rev      = 5;
   int64  size     = 6;
-  repeated bytes blocklist = 7;
+  repeated BlockRef blocks = 7;
   bool   is_dir   = 8;
 }
 
 message CommitFileRequest {
   int64  ns_id      = 1;
   string path       = 2;
-  string file_id    = 3;   // 新檔案為空
+  string file_id    = 3;   // 新檔案為空；有值時 path 必須等於該檔案目前路徑，否則 CONFLICT
   int64  parent_rev = 4;   // 新檔案為 0
   int64  size       = 5;
-  repeated bytes blocklist = 6;
+  repeated BlockRef blocks = 6;
   int64  client_mtime_unix_ms = 7;
 }
 message CommitFileResponse {
@@ -468,9 +521,10 @@ message CommitFileResponse {
   Status status = 1;
   int64  rev    = 2;
   string file_id = 3;
-  repeated BlockUpload need = 4;   // hash + presigned PUT URL
-  int64  latest_rev = 5;           // CONFLICT 時回傳
+  repeated BlockTransfer need = 4; // hash + presigned PUT（method、URL、必須原樣送出的 header），每次最多 1,000 個
+  int64  latest_rev = 5;           // CONFLICT 時回傳（0 表示已被刪除）
 }
+message BlockTransfer { bytes hash = 1; string method = 2; string url = 3; map<string, string> headers = 4; }
 ```
 
 **通知通道**（WebSocket，JSON）：
@@ -619,7 +673,7 @@ Planner 對每個 `file_id`（或路徑）做三方比對：
 | 防止 hash 偽造 | 上傳後伺服器驗證內容 hash；未驗證的 block 不得被 commit 引用 |
 | 去重下的存取控制 | 下載 block 前檢查請求者有權存取的某個 revision 確實引用該 `(block_owner_id, hash)`（不能只憑 hash 下載） |
 | 靜態加密 | 物件儲存 SSE；PostgreSQL 磁碟加密 |
-| 本地 | refresh token 存 OS keychain（macOS Keychain / Windows Credential Manager / libsecret） |
+| 本地 | refresh token 存 OS keychain（macOS Keychain / Windows Credential Manager / libsecret）。**M1–M4 暫存在客戶端設定目錄的 `credentials.json`（權限 0600）**，keychain 與 Device Authorization Grant 於 M5 與 Web 一起做 |
 | 稽核 | 登入、裝置授權、分享、權限變更、大量刪除寫入稽核日誌 |
 | 濫用防護 | Gateway 依用戶與 IP 限流；上傳配額檢查 |
 
@@ -889,6 +943,8 @@ flowchart LR
 | `DBX_LOG_FORMAT` | `text` | `json`（預設） |
 | `DBX_LOG_LEVEL` | `info` | `info` |
 | `DBX_HTTP_ADDR` | 依角色：api `:8080`、notify `:8081`、worker `:8082` | 同左 |
+| `DBX_GRPC_ADDR` | api `:8443`（本地為明文 h2c） | `:8443`（TLS 在 Gateway 終結，後端 h2c） |
+| `DBX_DEFAULT_QUOTA_BYTES` | `1099511627776`（1 TiB） | 依方案 |
 | `DBX_SHUTDOWN_DRAIN` | `0s` | `5s`（SIGTERM 後先讓 `/readyz` 失敗、繼續服務，等負載平衡器摘除） |
 | `DBX_SHUTDOWN_TIMEOUT` | `25s` | `25s`（需小於 `terminationGracePeriodSeconds` 減掉 drain） |
 
@@ -947,7 +1003,7 @@ dropboxlike/
 | 里程碑 | 範圍 | 完成標準 |
 |--------|------|----------|
 | **M0：開發環境** | `compose.yaml`、`Dockerfile`、Makefile、`.env.example`、`BlobStore` 介面（s3 實作）、migration 框架、CI 跑測試 | `make up` 一個指令起整套環境；`/readyz` 回 200 |
-| **M1：單裝置上傳下載** | chunker、Block Service、Metadata 基本 CRUD、客戶端上傳整個資料夾 | 在 compose 環境上傳 10 GB 資料夾後，在另一個客戶端 `ListFolder` + 下載，內容 hash 完全一致 |
+| **M1：單裝置上傳下載** | chunker、Block Service、Metadata 基本 CRUD（CommitFile / CreateFolder / ListFolder / MoveFile / DeleteFile）、AuthService（帳密 + JWT / refresh）、客戶端 CLI（`register` / `login` / `upload` / `ls` / `download`，單向推送與下載，尚無 daemon 與本地 SQLite） | 在 compose 環境上傳 10 GB 資料夾後，在另一個客戶端 `ListFolder` + 下載，內容 hash 完全一致 |
 | **M2：多裝置同步** | Journal、ListChanges、Notification、Watcher、三棵樹 Planner | 兩台裝置互相新增 / 修改 / 刪除 / 改名，P95 < 2 秒收斂 |
 | **M3：衝突與版本** | parent_rev 檢查、衝突副本、版本歷史、回收站、大量刪除保護 | e2e 測試覆蓋 §6.4 所有衝突情境，零資料遺失 |
 | **M4：分享資料夾** | shared namespace、掛載、權限、多 namespace 訂閱 | 3 個用戶在共享資料夾協作，權限正確 |

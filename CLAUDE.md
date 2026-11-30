@@ -4,7 +4,7 @@
 
 ## 專案現況
 
-Dropbox-like 多裝置文件同步系統（中型規模：數千～數萬用戶）。目前在里程碑 **M0（開發環境）**：伺服器骨架（設定、日誌、健康檢查、優雅關閉）、`BlobStore` s3 實作、migration 與初始 schema 已完成；業務功能從 M1 開始。
+Dropbox-like 多裝置文件同步系統（中型規模：數千～數萬用戶）。M0（開發環境）已完成；**M1（單裝置上傳下載）** 已實作：FastCDC chunker、AuthService（帳密 + JWT / refresh）、MetadataService（CommitFile / CreateFolder / ListFolder / MoveFile / DeleteFile）、BlockService（presigned URL、每 revision 的下載權限檢查）、一次性的客戶端 CLI。下一步是 M2（journal 拉取、通知、watcher、三棵樹 Planner、daemon）。
 完整設計見 `docs/design.md`，實作前先讀相關章節；設計若需變更，先更新文檔再改程式。
 
 - 溝通與文檔使用繁體中文；程式碼、識別字、commit message 使用英文。
@@ -44,15 +44,22 @@ Dropbox-like 多裝置文件同步系統（中型規模：數千～數萬用戶�
 ## 目錄結構（部分仍為規劃）
 
 ```
-cmd/{server,client,admin}   進入點；server 以子命令啟動不同服務
-internal/chunker            FastCDC（min 1MB / avg 4MB / max 16MB）
+cmd/{server,client,admin}   進入點；server 以子命令啟動不同服務；client 目前是 CLI（M2 改 daemon）
+internal/chunker            FastCDC（min 1MB / avg 4MB / max 16MB）；gear table 與 golden 測試是儲存格式，不可改
+internal/dbxpath            路徑正規化（NFC、path_lower、子樹範圍），伺服器與客戶端共用
+internal/{auth,access}      AuthService、JWT interceptor；namespace 角色檢查
+internal/metadata           MetadataService（所有 metadata 寫入的唯一入口）
+internal/blockstore         Block Service：缺少的 block、presigned URL、下載權限
+internal/rpcserver          api 角色的 gRPC server 組裝（interceptor、註冊、優雅關閉）
+internal/{clientapi,transfer}  客戶端：連線與 token 更新；整個資料夾上傳 / 下載
+internal/testutil/pgtest    整合測試用：每個測試建立獨立的已 migrate 資料庫
 internal/syncengine         Planner、三棵樹比對、操作佇列
 internal/watcher            fsnotify + 定期全掃描
 internal/localdb            客戶端 SQLite
 internal/{config,logging,lifecycle,database}  共用基礎（已建立）
 internal/blobstore          BlobStore 介面 + s3/（已建立）、gcs/（M6）
-internal/{metadata,blockstore,notify,auth,worker}
-proto/                      protobuf 定義
+internal/{notify,worker}
+proto/dbx/v1                protobuf 定義與產生的 Go 程式碼（產生的程式碼有 commit）
 migrations/                 SQL migrations（goose，embed 進 binary）
 test/e2e/                   多客戶端同步情境測試
 deploy/compose.yaml         本地開發環境
@@ -72,10 +79,22 @@ make up                # 全部在容器內（含 api / notify / worker）；mak
 make test              # 單元測試（不需外部服務）
 make test-integration  # 加上 MinIO / PostgreSQL 整合測試（需先 make deps；migration 測試用 dbx_test 資料庫）
 make migrate           # host 上執行 migration
+make proto             # 改了 .proto 後重新產生（先 make proto-tools 安裝 buf 與 plugins）
+make build-client      # 編譯客戶端到 bin/client
 go test ./internal/lifecycle -run TestReadyz   # 跑單一測試
 ```
 
-整合測試以環境變數開關：`DBX_TEST_S3=1`（MinIO）、`DBX_TEST_DATABASE_URL`（會刪光該資料庫的表，只能指向測試用資料庫）。
+客戶端（M1 CLI，伺服器 gRPC 在 `localhost:8443`，h2c 明文；密碼可用 `DBX_PASSWORD` 給）：
+
+```sh
+bin/client --config-dir .dev/clientA register --email a@example.com
+bin/client --config-dir .dev/clientA login --email a@example.com --device-name A
+bin/client --config-dir .dev/clientA upload ~/sync-test/A /proj
+bin/client --config-dir .dev/clientB download /proj ~/sync-test/B   # B 也要先 login
+bin/client --config-dir .dev/clientA ls -r /proj
+```
+
+整合測試以環境變數開關：`DBX_TEST_S3=1`（MinIO）、`DBX_TEST_DATABASE_URL`（會刪光該資料庫的表，只能指向測試用資料庫）。需要資料庫的新測試用 `pgtest.New(t)`，它會在同一個 server 上建立獨立的資料庫，避免和 migration 測試互刪表。`test/e2e` 兩個變數都要。
 
 ## 不可違反的設計原則
 
@@ -103,3 +122,6 @@ go test ./internal/lifecycle -run TestReadyz   # 跑單一測試
 - **去重範圍：每用戶**。`blocks` 主鍵為 `(user_id, hash)`，`file_revisions.block_owner_id` 指出 blocklist 屬於哪個用戶；查詢缺少的 block、下載權限檢查都要帶 user_id，不可只憑 hash（見 design.md §4.2）。
 - **不做智慧同步 / 隨選下載**（placeholder 檔案）。
 - **Delta 粒度維持 block 層級**（FastCDC 平均 4 MB），不做 rsync 式 delta。
+- **Block 存原始內容，暫不壓縮**（M1 決定，design.md §4.3）：presigned PUT 綁 `x-amz-checksum-sha256 = block hash`，物件存在即代表內容已驗證，伺服器不需重算。要加壓縮得先設計驗證流程。
+- **M1 auth**：帳密（argon2id）+ 15 分鐘 JWT + 輪換式 refresh token（重用已輪換的 token 會撤銷該裝置）。token 暫存在客戶端 config 目錄的 `credentials.json`（0600）；keychain 與 Device Authorization Grant 延到 M5。
+- **檔案移動會新增一筆沿用原 blocklist 的 revision**，讓 `latest_rev` 永遠指向 revision，`parent_rev` 也能擋並行移動（design.md §5.3）。

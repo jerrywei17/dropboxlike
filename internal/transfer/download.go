@@ -1,0 +1,275 @@
+package transfer
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+
+	"dropboxlike/internal/blockstore"
+	"dropboxlike/internal/dbxpath"
+	dbxv1 "dropboxlike/proto/dbx/v1"
+)
+
+// Downloader copies a server folder to the local disk (one-way, M1).
+type Downloader struct {
+	Meta     dbxv1.MetadataServiceClient
+	Blocks   dbxv1.BlockServiceClient
+	HTTP     *http.Client
+	NS       int64
+	Parallel int // concurrent block downloads; default DefaultDownloadParallel
+	Stats    *Stats
+}
+
+// DownloadTree writes every entry under remoteRoot into localRoot. Each
+// file is assembled in localRoot/.sync-tmp, verified block by block, and
+// renamed into place atomically. Existing local files are never
+// overwritten: identical ones are skipped, different ones are reported.
+func (d *Downloader) DownloadTree(ctx context.Context, remoteRoot, localRoot string) error {
+	if d.Stats == nil {
+		d.Stats = &Stats{}
+	}
+	par := d.Parallel
+	if par <= 0 {
+		par = DefaultDownloadParallel
+	}
+	remoteRoot, err := dbxpath.Clean(remoteRoot)
+	if err != nil {
+		return err
+	}
+	stream, err := d.Meta.ListFolder(ctx, &dbxv1.ListFolderRequest{NsId: d.NS, Path: remoteRoot, Recursive: true})
+	if err != nil {
+		return err
+	}
+	var entries []*dbxv1.FileEntry
+	for {
+		e, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		entries = append(entries, e)
+	}
+
+	if err := os.MkdirAll(localRoot, 0o755); err != nil {
+		return err
+	}
+	tmp := filepath.Join(localRoot, TmpDir)
+	if err := os.MkdirAll(tmp, 0o700); err != nil {
+		return err
+	}
+	defer os.Remove(tmp) // only succeeds when empty
+
+	// Folders first; the listing is sorted so parents come first.
+	for _, e := range entries {
+		if !e.GetIsDir() {
+			continue
+		}
+		p, err := localPath(localRoot, remoteRoot, e.GetPath())
+		if err != nil {
+			d.Stats.fail(e.GetPath(), err)
+			continue
+		}
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			d.Stats.fail(e.GetPath(), err)
+			continue
+		}
+		d.Stats.Folders.Add(1)
+	}
+
+	slots := make(chan struct{}, par)
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(max(par/2, 1))
+	for _, e := range entries {
+		if e.GetIsDir() {
+			continue
+		}
+		g.Go(func() error {
+			if err := d.downloadFile(gctx, e, remoteRoot, localRoot, tmp, slots); err != nil {
+				if ctx.Err() != nil {
+					return err
+				}
+				d.Stats.fail(e.GetPath(), err)
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	if n := len(d.Stats.Problems()); n > 0 {
+		return fmt.Errorf("%d entries failed or were skipped", n)
+	}
+	return nil
+}
+
+func (d *Downloader) downloadFile(ctx context.Context, e *dbxv1.FileEntry, remoteRoot, localRoot, tmpDir string, slots chan struct{}) error {
+	target, err := localPath(localRoot, remoteRoot, e.GetPath())
+	if err != nil {
+		return err
+	}
+	if same, err := matchesLocal(target, e); err != nil {
+		return err
+	} else if same {
+		d.Stats.Unchanged.Add(1)
+		return nil
+	}
+
+	f, err := os.CreateTemp(tmpDir, "dl-*")
+	if err != nil {
+		return err
+	}
+	tmpName := f.Name()
+	defer os.Remove(tmpName) // no-op after the rename
+	if err := d.fill(ctx, f, e, slots); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if ms := e.GetClientMtimeUnixMs(); ms > 0 {
+		t := time.UnixMilli(ms)
+		_ = os.Chtimes(tmpName, t, t)
+	}
+	// Re-check right before the rename: a local file that appeared or
+	// changed meanwhile must not be replaced (design.md §6.3 step 5).
+	if _, err := os.Lstat(target); err == nil {
+		return errors.New("a different local file exists, not overwritten")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		return err
+	}
+	d.Stats.Files.Add(1)
+	return nil
+}
+
+// matchesLocal reports whether target already holds e's content. A
+// different existing file is an error: it is never overwritten.
+func matchesLocal(target string, e *dbxv1.FileEntry) (bool, error) {
+	info, err := os.Lstat(target)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if info.Mode().IsRegular() && info.Size() == e.GetSize() {
+		blocks, err := hashFile(target)
+		if err != nil {
+			return false, err
+		}
+		if bytes.Equal(contentHash(blocks), e.GetContentHash()) {
+			return true, nil
+		}
+	}
+	return false, errors.New("a different local file exists, not overwritten")
+}
+
+// fill downloads every block of e into f at its offset. Blocks repeated in
+// the blocklist are fetched once and written at each offset.
+func (d *Downloader) fill(ctx context.Context, f *os.File, e *dbxv1.FileEntry, slots chan struct{}) error {
+	if err := f.Truncate(e.GetSize()); err != nil {
+		return err
+	}
+	type place struct{ offsets []int64 }
+	offsets := map[string]*place{}
+	var order []*dbxv1.BlockRef
+	var off int64
+	for _, b := range e.GetBlocks() {
+		p, ok := offsets[string(b.GetHash())]
+		if !ok {
+			p = &place{}
+			offsets[string(b.GetHash())] = p
+			order = append(order, b)
+		}
+		p.offsets = append(p.offsets, off)
+		off += b.GetSize()
+	}
+	if off != e.GetSize() {
+		return errors.New("server listing has inconsistent block sizes")
+	}
+
+	for start := 0; start < len(order); start += blockstore.MaxURLsPerCall {
+		batch := order[start:min(start+blockstore.MaxURLsPerCall, len(order))]
+		urls, err := d.urls(ctx, e, batch)
+		if err != nil {
+			return err
+		}
+		g, gctx := errgroup.WithContext(ctx)
+		for _, b := range batch {
+			select {
+			case slots <- struct{}{}:
+			case <-gctx.Done():
+				return g.Wait()
+			}
+			g.Go(func() error {
+				defer func() { <-slots }()
+				data, err := d.fetch(gctx, e, b, urls[string(b.GetHash())])
+				if err != nil {
+					return err
+				}
+				for _, o := range offsets[string(b.GetHash())].offsets {
+					if _, err := f.WriteAt(data, o); err != nil {
+						return err
+					}
+				}
+				d.Stats.Bytes.Add(b.GetSize())
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *Downloader) urls(ctx context.Context, e *dbxv1.FileEntry, blocks []*dbxv1.BlockRef) (map[string]*dbxv1.BlockTransfer, error) {
+	req := &dbxv1.GetBlockURLsRequest{NsId: d.NS, FileId: e.GetFileId(), Rev: e.GetRev()}
+	for _, b := range blocks {
+		req.Hashes = append(req.Hashes, b.GetHash())
+	}
+	resp, err := d.Blocks.GetBlockURLs(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]*dbxv1.BlockTransfer, len(resp.GetBlocks()))
+	for _, t := range resp.GetBlocks() {
+		out[string(t.GetHash())] = t
+	}
+	return out, nil
+}
+
+// fetch downloads one block; if its URL expired it asks for a new one.
+func (d *Downloader) fetch(ctx context.Context, e *dbxv1.FileEntry, b *dbxv1.BlockRef, t *dbxv1.BlockTransfer) ([]byte, error) {
+	for attempt := 0; ; attempt++ {
+		if t == nil {
+			return nil, errors.New("server returned no URL for a block")
+		}
+		data, err := getBlock(ctx, d.HTTP, t, b.GetSize(), make([]byte, 0, b.GetSize()))
+		if !errors.Is(err, errExpired) || attempt == 2 {
+			return data, err
+		}
+		urls, err := d.urls(ctx, e, []*dbxv1.BlockRef{b})
+		if err != nil {
+			return nil, err
+		}
+		t = urls[string(b.GetHash())]
+	}
+}

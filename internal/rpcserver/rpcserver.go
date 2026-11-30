@@ -1,0 +1,139 @@
+// Package rpcserver assembles the api role's gRPC server: interceptors,
+// service registration and graceful shutdown.
+package rpcserver
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"dropboxlike/internal/auth"
+	"dropboxlike/internal/blobstore"
+	"dropboxlike/internal/blockstore"
+	"dropboxlike/internal/metadata"
+	dbxv1 "dropboxlike/proto/dbx/v1"
+)
+
+// API holds what the api role's services need.
+type API struct {
+	Log          *slog.Logger
+	DB           *pgxpool.Pool
+	Blobs        blobstore.BlobStore
+	Signer       *auth.Signer
+	DefaultQuota int64
+}
+
+// NewAPI returns a gRPC server with AuthService, MetadataService and
+// BlockService registered.
+func NewAPI(a API) *grpc.Server {
+	srv := New(a.Log, a.Signer)
+	blocks := &blockstore.Service{DB: a.DB, Blobs: a.Blobs, Log: a.Log}
+	dbxv1.RegisterAuthServiceServer(srv, &auth.Service{DB: a.DB, Signer: a.Signer, Log: a.Log, DefaultQuota: a.DefaultQuota})
+	dbxv1.RegisterMetadataServiceServer(srv, &metadata.Service{DB: a.DB, Blocks: blocks, Log: a.Log})
+	dbxv1.RegisterBlockServiceServer(srv, blocks)
+	return srv
+}
+
+// New builds the gRPC server with recovery, authentication and
+// logging, in that order (outermost first). Requests rejected by
+// authentication are not logged; the logger sees the caller's principal.
+func New(log *slog.Logger, signer *auth.Signer) *grpc.Server {
+	return grpc.NewServer(
+		grpc.ChainUnaryInterceptor(recoverUnary(log), signer.UnaryInterceptor, logUnary(log)),
+		grpc.ChainStreamInterceptor(recoverStream(log), signer.StreamInterceptor, logStream(log)),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 20 * time.Second, PermitWithoutStream: true}),
+		grpc.MaxRecvMsgSize(16<<20),
+	)
+}
+
+// Task serves until ctx is cancelled, then stops gracefully, forcing
+// the stop after timeout. It runs as a lifecycle task, so it keeps serving
+// while the HTTP side drains.
+func Task(log *slog.Logger, srv *grpc.Server, ln net.Listener, timeout time.Duration) func(context.Context) error {
+	return func(ctx context.Context) error {
+		errc := make(chan error, 1)
+		go func() { errc <- srv.Serve(ln) }()
+		log.Info("grpc server started", "addr", ln.Addr().String())
+		select {
+		case err := <-errc:
+			return fmt.Errorf("grpc server: %w", err)
+		case <-ctx.Done():
+		}
+		done := make(chan struct{})
+		go func() { srv.GracefulStop(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(timeout):
+			log.Warn("grpc graceful stop timed out, closing connections")
+			srv.Stop()
+		}
+		return nil
+	}
+}
+
+func logRPC(ctx context.Context, log *slog.Logger, method string, start time.Time, err error) {
+	code := status.Code(err)
+	attrs := []any{"method", method, "code", code.String(), "duration_ms", time.Since(start).Milliseconds()}
+	if p, ok := auth.FromContext(ctx); ok {
+		attrs = append(attrs, "user_id", p.UserID)
+	}
+	switch code {
+	case codes.OK, codes.Canceled, codes.InvalidArgument, codes.NotFound, codes.AlreadyExists,
+		codes.PermissionDenied, codes.Unauthenticated, codes.FailedPrecondition, codes.Aborted:
+		log.DebugContext(ctx, "rpc", attrs...)
+	default:
+		// Messages of internal errors never name paths (design.md principle 10).
+		log.ErrorContext(ctx, "rpc failed", append(attrs, "err", err)...)
+	}
+}
+
+func logUnary(log *slog.Logger) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+		start := time.Now()
+		resp, err := h(ctx, req)
+		logRPC(ctx, log, info.FullMethod, start, err)
+		return resp, err
+	}
+}
+
+func logStream(log *slog.Logger) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, h grpc.StreamHandler) error {
+		start := time.Now()
+		err := h(srv, ss)
+		logRPC(ss.Context(), log, info.FullMethod, start, err)
+		return err
+	}
+}
+
+func recoverUnary(log *slog.Logger) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (resp any, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				log.ErrorContext(ctx, "panic in rpc", "method", info.FullMethod, "panic", fmt.Sprint(r))
+				err = status.Error(codes.Internal, "internal error")
+			}
+		}()
+		return h(ctx, req)
+	}
+}
+
+func recoverStream(log *slog.Logger) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, h grpc.StreamHandler) (err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				log.ErrorContext(ss.Context(), "panic in rpc", "method", info.FullMethod, "panic", fmt.Sprint(r))
+				err = status.Error(codes.Internal, "internal error")
+			}
+		}()
+		return h(srv, ss)
+	}
+}

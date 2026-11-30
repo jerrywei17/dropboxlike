@@ -1,0 +1,131 @@
+syntax = "proto3";
+
+package dbx.v1;
+
+option go_package = "dropboxlike/proto/dbx/v1;dbxv1";
+
+// MetadataService owns the file tree, revisions and journal.
+// Paths are NFC, start with "/" and have no trailing "/"; "/" is the
+// namespace root. See docs/design.md §6.
+service MetadataService {
+  // ListFolder streams the live entries under path, sorted by path.
+  rpc ListFolder(ListFolderRequest) returns (stream FileEntry);
+  // CommitFile creates or modifies a file. It is idempotent: call it again
+  // with the same arguments after uploading the blocks it asked for.
+  rpc CommitFile(CommitFileRequest) returns (CommitFileResponse);
+  // CreateFolder is idempotent: an existing folder at path is returned.
+  rpc CreateFolder(CreateFolderRequest) returns (CreateFolderResponse);
+  rpc MoveFile(MoveFileRequest) returns (MoveFileResponse);
+  // DeleteFile deletes a file, or a folder with everything under it.
+  rpc DeleteFile(DeleteFileRequest) returns (DeleteFileResponse);
+}
+
+// BlockRef identifies one content-defined block: SHA-256 of its bytes.
+message BlockRef {
+  bytes hash = 1;
+  int64 size = 2;
+}
+
+// BlockTransfer is a presigned request against the object store. Every
+// header must be sent unchanged; they are covered by the signature.
+message BlockTransfer {
+  bytes hash = 1;
+  string method = 2;
+  string url = 3;
+  map<string, string> headers = 4;
+}
+
+message ListFolderRequest {
+  int64 ns_id = 1;
+  string path = 2;
+  bool recursive = 3;
+}
+
+message FileEntry {
+  string file_id = 1;
+  string path = 2;
+  bool is_dir = 3;
+  int64 rev = 4;
+  // The fields below are empty for folders.
+  int64 size = 5;
+  repeated BlockRef blocks = 6;
+  bytes content_hash = 7;
+  int64 client_mtime_unix_ms = 8;
+}
+
+message CommitFileRequest {
+  int64 ns_id = 1;
+  string path = 2;
+  // Empty for a new file. When set, path must be the file's current path.
+  string file_id = 3;
+  // Revision the change is based on; 0 for a new file.
+  int64 parent_rev = 4;
+  int64 size = 5;
+  repeated BlockRef blocks = 6;
+  int64 client_mtime_unix_ms = 7;
+}
+
+message CommitFileResponse {
+  enum Status {
+    OK = 0;
+    // Upload the blocks in need, then commit again.
+    NEED_BLOCKS = 1;
+    // parent_rev is stale or the path is taken; see latest_rev.
+    CONFLICT = 2;
+    QUOTA_EXCEEDED = 3;
+  }
+  Status status = 1;
+  int64 rev = 2;
+  string file_id = 3;
+  // At most 1000 per response.
+  repeated BlockTransfer need = 4;
+  // For CONFLICT: the current revision, or 0 if the file was deleted or
+  // another entry holds the path.
+  int64 latest_rev = 5;
+}
+
+message CreateFolderRequest {
+  int64 ns_id = 1;
+  string path = 2;
+}
+
+message CreateFolderResponse {
+  string file_id = 1;
+  int64 rev = 2;
+  // False if the folder already existed.
+  bool created = 3;
+}
+
+message MoveFileRequest {
+  int64 ns_id = 1;
+  string file_id = 2;
+  int64 parent_rev = 3;
+  string new_path = 4;
+}
+
+message MoveFileResponse {
+  enum Status {
+    OK = 0;
+    CONFLICT = 1;
+  }
+  Status status = 1;
+  int64 rev = 2;
+  int64 latest_rev = 3;
+}
+
+message DeleteFileRequest {
+  int64 ns_id = 1;
+  string file_id = 2;
+  int64 parent_rev = 3;
+}
+
+message DeleteFileResponse {
+  enum Status {
+    OK = 0;
+    CONFLICT = 1;
+  }
+  Status status = 1;
+  // Journal seq of the delete.
+  int64 seq = 2;
+  int64 latest_rev = 3;
+}

@@ -1,0 +1,26 @@
+syntax = "proto3";
+
+package dbx.v1;
+
+import "dbx/v1/metadata.proto";
+
+option go_package = "dropboxlike/proto/dbx/v1;dbxv1";
+
+// BlockService hands out download URLs. Access is checked per revision:
+// the caller must be able to read the namespace and every hash must be in
+// that revision's blocklist (design.md §9).
+service BlockService {
+  rpc GetBlockURLs(GetBlockURLsRequest) returns (GetBlockURLsResponse);
+}
+
+message GetBlockURLsRequest {
+  int64 ns_id = 1;
+  string file_id = 2;
+  int64 rev = 3;
+  // At most 1000.
+  repeated bytes hashes = 4;
+}
+
+message GetBlockURLsResponse {
+  repeated BlockTransfer blocks = 1;
+}

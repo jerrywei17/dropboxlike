@@ -1,0 +1,49 @@
+syntax = "proto3";
+
+package dbx.v1;
+
+option go_package = "dropboxlike/proto/dbx/v1;dbxv1";
+
+// AuthService is the only service callable without an access token.
+// See docs/design.md §9.
+service AuthService {
+  rpc Register(RegisterRequest) returns (RegisterResponse);
+  // Login checks the password and registers a new device.
+  rpc Login(LoginRequest) returns (TokenResponse);
+  // Refresh rotates the refresh token: the old one stops working.
+  rpc Refresh(RefreshRequest) returns (TokenResponse);
+}
+
+message RegisterRequest {
+  string email = 1;
+  string password = 2;
+}
+
+message RegisterResponse {
+  int64 user_id = 1;
+  int64 root_ns_id = 2;
+}
+
+message LoginRequest {
+  string email = 1;
+  string password = 2;
+  // Shown in conflict-copy names.
+  string device_name = 3;
+  // windows | macos | linux | web
+  string platform = 4;
+}
+
+message RefreshRequest {
+  string refresh_token = 1;
+}
+
+message TokenResponse {
+  // JWT (HS256), short-lived.
+  string access_token = 1;
+  // Opaque; send it to Refresh to get a new pair.
+  string refresh_token = 2;
+  int64 access_expires_unix = 3;
+  int64 user_id = 4;
+  int64 root_ns_id = 5;
+  string device_id = 6;
+}

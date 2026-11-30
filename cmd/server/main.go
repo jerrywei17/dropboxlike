@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -21,12 +22,14 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"dropboxlike/internal/auth"
 	"dropboxlike/internal/blobstore"
 	"dropboxlike/internal/blobstore/s3"
 	"dropboxlike/internal/config"
 	"dropboxlike/internal/database"
 	"dropboxlike/internal/lifecycle"
 	"dropboxlike/internal/logging"
+	"dropboxlike/internal/rpcserver"
 )
 
 // version is set at build time with -ldflags "-X main.version=<sha>".
@@ -35,7 +38,7 @@ var version = "dev"
 const usage = `usage: server <command> [args]
 
 commands:
-  api                         gRPC + REST API (Metadata, Block, Auth)
+  api                         gRPC API (Auth, Metadata, Block); REST gateway in M5
   notify                      WebSocket change notifications
   worker gc|versions|all      background jobs
   migrate up|down|status|version
@@ -111,7 +114,11 @@ func run(args []string, stdout, stderr io.Writer) error {
 }
 
 func runAPI(ctx context.Context, log *slog.Logger, cfg *config.Config) error {
-	if err := errors.Join(cfg.RequireDatabase(), cfg.RequireRedis(), cfg.RequireBlob()); err != nil {
+	if err := errors.Join(cfg.RequireDatabase(), cfg.RequireRedis(), cfg.RequireBlob(), cfg.RequireJWT()); err != nil {
+		return err
+	}
+	signer, err := auth.NewSigner(cfg.JWTSigningKey)
+	if err != nil {
 		return err
 	}
 	pool, err := database.Open(ctx, cfg.DatabaseURL)
@@ -124,7 +131,8 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg *config.Config) error {
 		return err
 	}
 	defer rdb.Close()
-	if _, err := openBlobStore(cfg); err != nil {
+	blobs, err := openBlobStore(cfg)
+	if err != nil {
 		return err
 	}
 
@@ -132,8 +140,18 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg *config.Config) error {
 	health.AddCheck("postgres", pool.Ping)
 	health.AddCheck("redis", func(ctx context.Context) error { return rdb.Ping(ctx).Err() })
 
-	// gRPC services and the REST gateway are added in M1.
-	return server(log, cfg, http.NewServeMux(), health).Run(ctx)
+	grpcSrv := rpcserver.NewAPI(rpcserver.API{
+		Log: log, DB: pool, Blobs: blobs, Signer: signer, DefaultQuota: cfg.DefaultQuotaBytes,
+	})
+	ln, err := net.Listen("tcp", cfg.GRPCAddr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", cfg.GRPCAddr, err)
+	}
+
+	// The REST gateway for the web client is added in M5.
+	s := server(log, cfg, http.NewServeMux(), health)
+	s.Tasks = append(s.Tasks, rpcserver.Task(log, grpcSrv, ln, cfg.ShutdownTimeout))
+	return s.Run(ctx)
 }
 
 func runNotify(ctx context.Context, log *slog.Logger, cfg *config.Config) error {

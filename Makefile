@@ -8,7 +8,7 @@ VERSION ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 WITH_ENV := set -a && source ./.env && set +a &&
 
 .PHONY: help deps up down clean logs ps migrate run-api run-notify run-worker \
-        build image test test-integration vet fmt fmt-check
+        build build-client image test test-integration vet fmt fmt-check proto proto-tools
 
 help: ## List targets
 	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*## "}{printf "  %-17s %s\n",$$1,$$2}'
@@ -51,6 +51,9 @@ run-worker: .env ## Run all worker jobs on the host
 build: ## Build the server binary into bin/
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-X main.version=$(VERSION)" -o bin/server ./cmd/server
 
+build-client: ## Build the desktop client into bin/
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-X main.version=$(VERSION)" -o bin/client ./cmd/client
+
 image: ## Build the server container image
 	docker build --build-arg VERSION=$(VERSION) -t dropboxlike-server:$(VERSION) .
 
@@ -69,6 +72,16 @@ vet: ## go vet
 
 fmt: ## gofmt all files
 	gofmt -w .
+
+# Generated code in proto/ is committed, so only changing a .proto needs this.
+proto-tools: ## Install buf and the protoc-gen-go plugins into $(go env GOPATH)/bin
+	$(GO) install github.com/bufbuild/buf/cmd/buf@v1.75.0
+	$(GO) install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+	$(GO) install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
+
+proto: ## Lint and regenerate Go code from proto/ (needs `make proto-tools`)
+	PATH="$$($(GO) env GOPATH)/bin:$$PATH" buf lint
+	PATH="$$($(GO) env GOPATH)/bin:$$PATH" buf generate
 
 fmt-check: ## Fail if any file is not gofmt-ed
 	@out=$$(gofmt -l .); if [ -n "$$out" ]; then echo "not gofmt-ed:"; echo "$$out"; exit 1; fi
