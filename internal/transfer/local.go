@@ -17,8 +17,9 @@ import (
 // TmpDir is the hidden staging folder inside a sync root (design.md §6.3).
 const TmpDir = ".sync-tmp"
 
-// Ignored reports whether a file name is never synced (design.md §7.5).
-// .syncignore support comes with the watcher in M2.
+// Ignored reports whether a file name is never synced: the built-in junk
+// list of design.md §7.5. User rules (.syncignore) are applied by the
+// sync engine, see internal/syncignore.
 func Ignored(name string) bool {
 	switch name {
 	case ".DS_Store", "Thumbs.db", "desktop.ini", TmpDir:

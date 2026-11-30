@@ -167,6 +167,56 @@ func (DeleteFileResponse_Status) EnumDescriptor() ([]byte, []int) {
 	return file_dbx_v1_metadata_proto_rawDescGZIP(), []int{11, 0}
 }
 
+type RestoreRevisionResponse_Status int32
+
+const (
+	RestoreRevisionResponse_OK RestoreRevisionResponse_Status = 0
+	// parent_rev is stale or the target path is taken; see latest_rev.
+	RestoreRevisionResponse_CONFLICT       RestoreRevisionResponse_Status = 1
+	RestoreRevisionResponse_QUOTA_EXCEEDED RestoreRevisionResponse_Status = 2
+)
+
+// Enum value maps for RestoreRevisionResponse_Status.
+var (
+	RestoreRevisionResponse_Status_name = map[int32]string{
+		0: "OK",
+		1: "CONFLICT",
+		2: "QUOTA_EXCEEDED",
+	}
+	RestoreRevisionResponse_Status_value = map[string]int32{
+		"OK":             0,
+		"CONFLICT":       1,
+		"QUOTA_EXCEEDED": 2,
+	}
+)
+
+func (x RestoreRevisionResponse_Status) Enum() *RestoreRevisionResponse_Status {
+	p := new(RestoreRevisionResponse_Status)
+	*p = x
+	return p
+}
+
+func (x RestoreRevisionResponse_Status) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RestoreRevisionResponse_Status) Descriptor() protoreflect.EnumDescriptor {
+	return file_dbx_v1_metadata_proto_enumTypes[3].Descriptor()
+}
+
+func (RestoreRevisionResponse_Status) Type() protoreflect.EnumType {
+	return &file_dbx_v1_metadata_proto_enumTypes[3]
+}
+
+func (x RestoreRevisionResponse_Status) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RestoreRevisionResponse_Status.Descriptor instead.
+func (RestoreRevisionResponse_Status) EnumDescriptor() ([]byte, []int) {
+	return file_dbx_v1_metadata_proto_rawDescGZIP(), []int{21, 0}
+}
+
 // BlockRef identifies one content-defined block: SHA-256 of its bytes.
 type BlockRef struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -866,10 +916,15 @@ func (x *MoveFileResponse) GetLatestRev() int64 {
 }
 
 type DeleteFileRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	NsId          int64                  `protobuf:"varint,1,opt,name=ns_id,json=nsId,proto3" json:"ns_id,omitempty"`
-	FileId        string                 `protobuf:"bytes,2,opt,name=file_id,json=fileId,proto3" json:"file_id,omitempty"`
-	ParentRev     int64                  `protobuf:"varint,3,opt,name=parent_rev,json=parentRev,proto3" json:"parent_rev,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	NsId      int64                  `protobuf:"varint,1,opt,name=ns_id,json=nsId,proto3" json:"ns_id,omitempty"`
+	FileId    string                 `protobuf:"bytes,2,opt,name=file_id,json=fileId,proto3" json:"file_id,omitempty"`
+	ParentRev int64                  `protobuf:"varint,3,opt,name=parent_rev,json=parentRev,proto3" json:"parent_rev,omitempty"`
+	// Folders only, optional: the journal seq the caller's view of the
+	// subtree is from. If anything in the subtree was written after it,
+	// the delete is a CONFLICT, so a change the caller has not seen is
+	// never deleted along with the folder (design.md §6.4).
+	Cursor        int64 `protobuf:"varint,4,opt,name=cursor,proto3" json:"cursor,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -921,6 +976,13 @@ func (x *DeleteFileRequest) GetFileId() string {
 func (x *DeleteFileRequest) GetParentRev() int64 {
 	if x != nil {
 		return x.ParentRev
+	}
+	return 0
+}
+
+func (x *DeleteFileRequest) GetCursor() int64 {
+	if x != nil {
+		return x.Cursor
 	}
 	return 0
 }
@@ -1335,6 +1397,605 @@ func (x *GetLatestCursorResponse) GetCursor() int64 {
 	return 0
 }
 
+type ListRevisionsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	NsId  int64                  `protobuf:"varint,1,opt,name=ns_id,json=nsId,proto3" json:"ns_id,omitempty"`
+	// Either file_id (live or deleted), or the path of a live file.
+	FileId string `protobuf:"bytes,2,opt,name=file_id,json=fileId,proto3" json:"file_id,omitempty"`
+	Path   string `protobuf:"bytes,3,opt,name=path,proto3" json:"path,omitempty"`
+	// Default and maximum 1000.
+	Limit         int32 `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListRevisionsRequest) Reset() {
+	*x = ListRevisionsRequest{}
+	mi := &file_dbx_v1_metadata_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListRevisionsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListRevisionsRequest) ProtoMessage() {}
+
+func (x *ListRevisionsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_metadata_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListRevisionsRequest.ProtoReflect.Descriptor instead.
+func (*ListRevisionsRequest) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_metadata_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *ListRevisionsRequest) GetNsId() int64 {
+	if x != nil {
+		return x.NsId
+	}
+	return 0
+}
+
+func (x *ListRevisionsRequest) GetFileId() string {
+	if x != nil {
+		return x.FileId
+	}
+	return ""
+}
+
+func (x *ListRevisionsRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *ListRevisionsRequest) GetLimit() int32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+type ListRevisionsResponse struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	FileId    string                 `protobuf:"bytes,1,opt,name=file_id,json=fileId,proto3" json:"file_id,omitempty"`
+	Path      string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	Deleted   bool                   `protobuf:"varint,3,opt,name=deleted,proto3" json:"deleted,omitempty"`
+	LatestRev int64                  `protobuf:"varint,4,opt,name=latest_rev,json=latestRev,proto3" json:"latest_rev,omitempty"`
+	// Newest first.
+	Revisions     []*Revision `protobuf:"bytes,5,rep,name=revisions,proto3" json:"revisions,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListRevisionsResponse) Reset() {
+	*x = ListRevisionsResponse{}
+	mi := &file_dbx_v1_metadata_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListRevisionsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListRevisionsResponse) ProtoMessage() {}
+
+func (x *ListRevisionsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_metadata_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListRevisionsResponse.ProtoReflect.Descriptor instead.
+func (*ListRevisionsResponse) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_metadata_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *ListRevisionsResponse) GetFileId() string {
+	if x != nil {
+		return x.FileId
+	}
+	return ""
+}
+
+func (x *ListRevisionsResponse) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *ListRevisionsResponse) GetDeleted() bool {
+	if x != nil {
+		return x.Deleted
+	}
+	return false
+}
+
+func (x *ListRevisionsResponse) GetLatestRev() int64 {
+	if x != nil {
+		return x.LatestRev
+	}
+	return 0
+}
+
+func (x *ListRevisionsResponse) GetRevisions() []*Revision {
+	if x != nil {
+		return x.Revisions
+	}
+	return nil
+}
+
+type Revision struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Rev   int64                  `protobuf:"varint,1,opt,name=rev,proto3" json:"rev,omitempty"`
+	// Journal op that produced it: add | modify | move | restore.
+	Op                string `protobuf:"bytes,2,opt,name=op,proto3" json:"op,omitempty"`
+	Size              int64  `protobuf:"varint,3,opt,name=size,proto3" json:"size,omitempty"`
+	ContentHash       []byte `protobuf:"bytes,4,opt,name=content_hash,json=contentHash,proto3" json:"content_hash,omitempty"`
+	ClientMtimeUnixMs int64  `protobuf:"varint,5,opt,name=client_mtime_unix_ms,json=clientMtimeUnixMs,proto3" json:"client_mtime_unix_ms,omitempty"`
+	CreatedUnixMs     int64  `protobuf:"varint,6,opt,name=created_unix_ms,json=createdUnixMs,proto3" json:"created_unix_ms,omitempty"`
+	// Name of the device that wrote it; empty if unknown.
+	DeviceName    string `protobuf:"bytes,7,opt,name=device_name,json=deviceName,proto3" json:"device_name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Revision) Reset() {
+	*x = Revision{}
+	mi := &file_dbx_v1_metadata_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Revision) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Revision) ProtoMessage() {}
+
+func (x *Revision) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_metadata_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Revision.ProtoReflect.Descriptor instead.
+func (*Revision) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_metadata_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *Revision) GetRev() int64 {
+	if x != nil {
+		return x.Rev
+	}
+	return 0
+}
+
+func (x *Revision) GetOp() string {
+	if x != nil {
+		return x.Op
+	}
+	return ""
+}
+
+func (x *Revision) GetSize() int64 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
+}
+
+func (x *Revision) GetContentHash() []byte {
+	if x != nil {
+		return x.ContentHash
+	}
+	return nil
+}
+
+func (x *Revision) GetClientMtimeUnixMs() int64 {
+	if x != nil {
+		return x.ClientMtimeUnixMs
+	}
+	return 0
+}
+
+func (x *Revision) GetCreatedUnixMs() int64 {
+	if x != nil {
+		return x.CreatedUnixMs
+	}
+	return 0
+}
+
+func (x *Revision) GetDeviceName() string {
+	if x != nil {
+		return x.DeviceName
+	}
+	return ""
+}
+
+type RestoreRevisionRequest struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	NsId   int64                  `protobuf:"varint,1,opt,name=ns_id,json=nsId,proto3" json:"ns_id,omitempty"`
+	FileId string                 `protobuf:"bytes,2,opt,name=file_id,json=fileId,proto3" json:"file_id,omitempty"`
+	// Revision to restore; 0 means the latest one. Ignored for folders.
+	Rev int64 `protobuf:"varint,3,opt,name=rev,proto3" json:"rev,omitempty"`
+	// Must equal the entry's latest_rev (a delete does not change it).
+	ParentRev int64 `protobuf:"varint,4,opt,name=parent_rev,json=parentRev,proto3" json:"parent_rev,omitempty"`
+	// Deleted entries only: where to restore to (default: where it was).
+	Path          string `protobuf:"bytes,5,opt,name=path,proto3" json:"path,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RestoreRevisionRequest) Reset() {
+	*x = RestoreRevisionRequest{}
+	mi := &file_dbx_v1_metadata_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RestoreRevisionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RestoreRevisionRequest) ProtoMessage() {}
+
+func (x *RestoreRevisionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_metadata_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RestoreRevisionRequest.ProtoReflect.Descriptor instead.
+func (*RestoreRevisionRequest) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_metadata_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *RestoreRevisionRequest) GetNsId() int64 {
+	if x != nil {
+		return x.NsId
+	}
+	return 0
+}
+
+func (x *RestoreRevisionRequest) GetFileId() string {
+	if x != nil {
+		return x.FileId
+	}
+	return ""
+}
+
+func (x *RestoreRevisionRequest) GetRev() int64 {
+	if x != nil {
+		return x.Rev
+	}
+	return 0
+}
+
+func (x *RestoreRevisionRequest) GetParentRev() int64 {
+	if x != nil {
+		return x.ParentRev
+	}
+	return 0
+}
+
+func (x *RestoreRevisionRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+type RestoreRevisionResponse struct {
+	state  protoimpl.MessageState         `protogen:"open.v1"`
+	Status RestoreRevisionResponse_Status `protobuf:"varint,1,opt,name=status,proto3,enum=dbx.v1.RestoreRevisionResponse_Status" json:"status,omitempty"`
+	// The new latest_rev of the entry.
+	Rev  int64  `protobuf:"varint,2,opt,name=rev,proto3" json:"rev,omitempty"`
+	Path string `protobuf:"bytes,3,opt,name=path,proto3" json:"path,omitempty"`
+	// Entries brought back (a folder counts its contents too); 0 if the
+	// revision was already current.
+	Restored      int32 `protobuf:"varint,4,opt,name=restored,proto3" json:"restored,omitempty"`
+	LatestRev     int64 `protobuf:"varint,5,opt,name=latest_rev,json=latestRev,proto3" json:"latest_rev,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RestoreRevisionResponse) Reset() {
+	*x = RestoreRevisionResponse{}
+	mi := &file_dbx_v1_metadata_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RestoreRevisionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RestoreRevisionResponse) ProtoMessage() {}
+
+func (x *RestoreRevisionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_metadata_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RestoreRevisionResponse.ProtoReflect.Descriptor instead.
+func (*RestoreRevisionResponse) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_metadata_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *RestoreRevisionResponse) GetStatus() RestoreRevisionResponse_Status {
+	if x != nil {
+		return x.Status
+	}
+	return RestoreRevisionResponse_OK
+}
+
+func (x *RestoreRevisionResponse) GetRev() int64 {
+	if x != nil {
+		return x.Rev
+	}
+	return 0
+}
+
+func (x *RestoreRevisionResponse) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *RestoreRevisionResponse) GetRestored() int32 {
+	if x != nil {
+		return x.Restored
+	}
+	return 0
+}
+
+func (x *RestoreRevisionResponse) GetLatestRev() int64 {
+	if x != nil {
+		return x.LatestRev
+	}
+	return 0
+}
+
+type ListDeletedRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	NsId  int64                  `protobuf:"varint,1,opt,name=ns_id,json=nsId,proto3" json:"ns_id,omitempty"`
+	// Only entries that were under this folder; default "/".
+	Path string `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	// Default and maximum 1000.
+	Limit         int32 `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListDeletedRequest) Reset() {
+	*x = ListDeletedRequest{}
+	mi := &file_dbx_v1_metadata_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListDeletedRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListDeletedRequest) ProtoMessage() {}
+
+func (x *ListDeletedRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_metadata_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListDeletedRequest.ProtoReflect.Descriptor instead.
+func (*ListDeletedRequest) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_metadata_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *ListDeletedRequest) GetNsId() int64 {
+	if x != nil {
+		return x.NsId
+	}
+	return 0
+}
+
+func (x *ListDeletedRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *ListDeletedRequest) GetLimit() int32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+type ListDeletedResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Newest first.
+	Entries       []*DeletedEntry `protobuf:"bytes,1,rep,name=entries,proto3" json:"entries,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListDeletedResponse) Reset() {
+	*x = ListDeletedResponse{}
+	mi := &file_dbx_v1_metadata_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListDeletedResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListDeletedResponse) ProtoMessage() {}
+
+func (x *ListDeletedResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_metadata_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListDeletedResponse.ProtoReflect.Descriptor instead.
+func (*ListDeletedResponse) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_metadata_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *ListDeletedResponse) GetEntries() []*DeletedEntry {
+	if x != nil {
+		return x.Entries
+	}
+	return nil
+}
+
+type DeletedEntry struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	FileId        string                 `protobuf:"bytes,1,opt,name=file_id,json=fileId,proto3" json:"file_id,omitempty"`
+	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	IsDir         bool                   `protobuf:"varint,3,opt,name=is_dir,json=isDir,proto3" json:"is_dir,omitempty"`
+	Size          int64                  `protobuf:"varint,4,opt,name=size,proto3" json:"size,omitempty"`
+	LatestRev     int64                  `protobuf:"varint,5,opt,name=latest_rev,json=latestRev,proto3" json:"latest_rev,omitempty"`
+	DeletedUnixMs int64                  `protobuf:"varint,6,opt,name=deleted_unix_ms,json=deletedUnixMs,proto3" json:"deleted_unix_ms,omitempty"`
+	// Entries removed by the same delete, including this one.
+	Entries       int32 `protobuf:"varint,7,opt,name=entries,proto3" json:"entries,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeletedEntry) Reset() {
+	*x = DeletedEntry{}
+	mi := &file_dbx_v1_metadata_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeletedEntry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeletedEntry) ProtoMessage() {}
+
+func (x *DeletedEntry) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_metadata_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeletedEntry.ProtoReflect.Descriptor instead.
+func (*DeletedEntry) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_metadata_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *DeletedEntry) GetFileId() string {
+	if x != nil {
+		return x.FileId
+	}
+	return ""
+}
+
+func (x *DeletedEntry) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *DeletedEntry) GetIsDir() bool {
+	if x != nil {
+		return x.IsDir
+	}
+	return false
+}
+
+func (x *DeletedEntry) GetSize() int64 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
+}
+
+func (x *DeletedEntry) GetLatestRev() int64 {
+	if x != nil {
+		return x.LatestRev
+	}
+	return 0
+}
+
+func (x *DeletedEntry) GetDeletedUnixMs() int64 {
+	if x != nil {
+		return x.DeletedUnixMs
+	}
+	return 0
+}
+
+func (x *DeletedEntry) GetEntries() int32 {
+	if x != nil {
+		return x.Entries
+	}
+	return 0
+}
+
 var File_dbx_v1_metadata_proto protoreflect.FileDescriptor
 
 const file_dbx_v1_metadata_proto_rawDesc = "" +
@@ -1405,12 +2066,13 @@ const file_dbx_v1_metadata_proto_rawDesc = "" +
 	"latest_rev\x18\x03 \x01(\x03R\tlatestRev\"\x1e\n" +
 	"\x06Status\x12\x06\n" +
 	"\x02OK\x10\x00\x12\f\n" +
-	"\bCONFLICT\x10\x01\"`\n" +
+	"\bCONFLICT\x10\x01\"x\n" +
 	"\x11DeleteFileRequest\x12\x13\n" +
 	"\x05ns_id\x18\x01 \x01(\x03R\x04nsId\x12\x17\n" +
 	"\afile_id\x18\x02 \x01(\tR\x06fileId\x12\x1d\n" +
 	"\n" +
-	"parent_rev\x18\x03 \x01(\x03R\tparentRev\"\xa0\x01\n" +
+	"parent_rev\x18\x03 \x01(\x03R\tparentRev\x12\x16\n" +
+	"\x06cursor\x18\x04 \x01(\x03R\x06cursor\"\xa0\x01\n" +
 	"\x12DeleteFileResponse\x129\n" +
 	"\x06status\x18\x01 \x01(\x0e2!.dbx.v1.DeleteFileResponse.StatusR\x06status\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x03R\x03seq\x12\x1d\n" +
@@ -1445,7 +2107,61 @@ const file_dbx_v1_metadata_proto_rawDesc = "" +
 	"\x16GetLatestCursorRequest\x12\x13\n" +
 	"\x05ns_id\x18\x01 \x01(\x03R\x04nsId\"1\n" +
 	"\x17GetLatestCursorResponse\x12\x16\n" +
-	"\x06cursor\x18\x01 \x01(\x03R\x06cursor2\xff\x03\n" +
+	"\x06cursor\x18\x01 \x01(\x03R\x06cursor\"n\n" +
+	"\x14ListRevisionsRequest\x12\x13\n" +
+	"\x05ns_id\x18\x01 \x01(\x03R\x04nsId\x12\x17\n" +
+	"\afile_id\x18\x02 \x01(\tR\x06fileId\x12\x12\n" +
+	"\x04path\x18\x03 \x01(\tR\x04path\x12\x14\n" +
+	"\x05limit\x18\x04 \x01(\x05R\x05limit\"\xad\x01\n" +
+	"\x15ListRevisionsResponse\x12\x17\n" +
+	"\afile_id\x18\x01 \x01(\tR\x06fileId\x12\x12\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\x12\x18\n" +
+	"\adeleted\x18\x03 \x01(\bR\adeleted\x12\x1d\n" +
+	"\n" +
+	"latest_rev\x18\x04 \x01(\x03R\tlatestRev\x12.\n" +
+	"\trevisions\x18\x05 \x03(\v2\x10.dbx.v1.RevisionR\trevisions\"\xdd\x01\n" +
+	"\bRevision\x12\x10\n" +
+	"\x03rev\x18\x01 \x01(\x03R\x03rev\x12\x0e\n" +
+	"\x02op\x18\x02 \x01(\tR\x02op\x12\x12\n" +
+	"\x04size\x18\x03 \x01(\x03R\x04size\x12!\n" +
+	"\fcontent_hash\x18\x04 \x01(\fR\vcontentHash\x12/\n" +
+	"\x14client_mtime_unix_ms\x18\x05 \x01(\x03R\x11clientMtimeUnixMs\x12&\n" +
+	"\x0fcreated_unix_ms\x18\x06 \x01(\x03R\rcreatedUnixMs\x12\x1f\n" +
+	"\vdevice_name\x18\a \x01(\tR\n" +
+	"deviceName\"\x8b\x01\n" +
+	"\x16RestoreRevisionRequest\x12\x13\n" +
+	"\x05ns_id\x18\x01 \x01(\x03R\x04nsId\x12\x17\n" +
+	"\afile_id\x18\x02 \x01(\tR\x06fileId\x12\x10\n" +
+	"\x03rev\x18\x03 \x01(\x03R\x03rev\x12\x1d\n" +
+	"\n" +
+	"parent_rev\x18\x04 \x01(\x03R\tparentRev\x12\x12\n" +
+	"\x04path\x18\x05 \x01(\tR\x04path\"\xee\x01\n" +
+	"\x17RestoreRevisionResponse\x12>\n" +
+	"\x06status\x18\x01 \x01(\x0e2&.dbx.v1.RestoreRevisionResponse.StatusR\x06status\x12\x10\n" +
+	"\x03rev\x18\x02 \x01(\x03R\x03rev\x12\x12\n" +
+	"\x04path\x18\x03 \x01(\tR\x04path\x12\x1a\n" +
+	"\brestored\x18\x04 \x01(\x05R\brestored\x12\x1d\n" +
+	"\n" +
+	"latest_rev\x18\x05 \x01(\x03R\tlatestRev\"2\n" +
+	"\x06Status\x12\x06\n" +
+	"\x02OK\x10\x00\x12\f\n" +
+	"\bCONFLICT\x10\x01\x12\x12\n" +
+	"\x0eQUOTA_EXCEEDED\x10\x02\"S\n" +
+	"\x12ListDeletedRequest\x12\x13\n" +
+	"\x05ns_id\x18\x01 \x01(\x03R\x04nsId\x12\x12\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\x12\x14\n" +
+	"\x05limit\x18\x03 \x01(\x05R\x05limit\"E\n" +
+	"\x13ListDeletedResponse\x12.\n" +
+	"\aentries\x18\x01 \x03(\v2\x14.dbx.v1.DeletedEntryR\aentries\"\xc7\x01\n" +
+	"\fDeletedEntry\x12\x17\n" +
+	"\afile_id\x18\x01 \x01(\tR\x06fileId\x12\x12\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\x12\x15\n" +
+	"\x06is_dir\x18\x03 \x01(\bR\x05isDir\x12\x12\n" +
+	"\x04size\x18\x04 \x01(\x03R\x04size\x12\x1d\n" +
+	"\n" +
+	"latest_rev\x18\x05 \x01(\x03R\tlatestRev\x12&\n" +
+	"\x0fdeleted_unix_ms\x18\x06 \x01(\x03R\rdeletedUnixMs\x12\x18\n" +
+	"\aentries\x18\a \x01(\x05R\aentries2\xe9\x05\n" +
 	"\x0fMetadataService\x12F\n" +
 	"\vListChanges\x12\x1a.dbx.v1.ListChangesRequest\x1a\x1b.dbx.v1.ListChangesResponse\x12R\n" +
 	"\x0fGetLatestCursor\x12\x1e.dbx.v1.GetLatestCursorRequest\x1a\x1f.dbx.v1.GetLatestCursorResponse\x12<\n" +
@@ -1456,7 +2172,10 @@ const file_dbx_v1_metadata_proto_rawDesc = "" +
 	"\fCreateFolder\x12\x1b.dbx.v1.CreateFolderRequest\x1a\x1c.dbx.v1.CreateFolderResponse\x12=\n" +
 	"\bMoveFile\x12\x17.dbx.v1.MoveFileRequest\x1a\x18.dbx.v1.MoveFileResponse\x12C\n" +
 	"\n" +
-	"DeleteFile\x12\x19.dbx.v1.DeleteFileRequest\x1a\x1a.dbx.v1.DeleteFileResponseB Z\x1edropboxlike/proto/dbx/v1;dbxv1b\x06proto3"
+	"DeleteFile\x12\x19.dbx.v1.DeleteFileRequest\x1a\x1a.dbx.v1.DeleteFileResponse\x12L\n" +
+	"\rListRevisions\x12\x1c.dbx.v1.ListRevisionsRequest\x1a\x1d.dbx.v1.ListRevisionsResponse\x12R\n" +
+	"\x0fRestoreRevision\x12\x1e.dbx.v1.RestoreRevisionRequest\x1a\x1f.dbx.v1.RestoreRevisionResponse\x12F\n" +
+	"\vListDeleted\x12\x1a.dbx.v1.ListDeletedRequest\x1a\x1b.dbx.v1.ListDeletedResponseB Z\x1edropboxlike/proto/dbx/v1;dbxv1b\x06proto3"
 
 var (
 	file_dbx_v1_metadata_proto_rawDescOnce sync.Once
@@ -1470,60 +2189,78 @@ func file_dbx_v1_metadata_proto_rawDescGZIP() []byte {
 	return file_dbx_v1_metadata_proto_rawDescData
 }
 
-var file_dbx_v1_metadata_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_dbx_v1_metadata_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
+var file_dbx_v1_metadata_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
+var file_dbx_v1_metadata_proto_msgTypes = make([]protoimpl.MessageInfo, 26)
 var file_dbx_v1_metadata_proto_goTypes = []any{
-	(CommitFileResponse_Status)(0),  // 0: dbx.v1.CommitFileResponse.Status
-	(MoveFileResponse_Status)(0),    // 1: dbx.v1.MoveFileResponse.Status
-	(DeleteFileResponse_Status)(0),  // 2: dbx.v1.DeleteFileResponse.Status
-	(*BlockRef)(nil),                // 3: dbx.v1.BlockRef
-	(*BlockTransfer)(nil),           // 4: dbx.v1.BlockTransfer
-	(*ListFolderRequest)(nil),       // 5: dbx.v1.ListFolderRequest
-	(*FileEntry)(nil),               // 6: dbx.v1.FileEntry
-	(*CommitFileRequest)(nil),       // 7: dbx.v1.CommitFileRequest
-	(*CommitFileResponse)(nil),      // 8: dbx.v1.CommitFileResponse
-	(*CreateFolderRequest)(nil),     // 9: dbx.v1.CreateFolderRequest
-	(*CreateFolderResponse)(nil),    // 10: dbx.v1.CreateFolderResponse
-	(*MoveFileRequest)(nil),         // 11: dbx.v1.MoveFileRequest
-	(*MoveFileResponse)(nil),        // 12: dbx.v1.MoveFileResponse
-	(*DeleteFileRequest)(nil),       // 13: dbx.v1.DeleteFileRequest
-	(*DeleteFileResponse)(nil),      // 14: dbx.v1.DeleteFileResponse
-	(*ListChangesRequest)(nil),      // 15: dbx.v1.ListChangesRequest
-	(*ListChangesResponse)(nil),     // 16: dbx.v1.ListChangesResponse
-	(*Change)(nil),                  // 17: dbx.v1.Change
-	(*GetLatestCursorRequest)(nil),  // 18: dbx.v1.GetLatestCursorRequest
-	(*GetLatestCursorResponse)(nil), // 19: dbx.v1.GetLatestCursorResponse
-	nil,                             // 20: dbx.v1.BlockTransfer.HeadersEntry
+	(CommitFileResponse_Status)(0),      // 0: dbx.v1.CommitFileResponse.Status
+	(MoveFileResponse_Status)(0),        // 1: dbx.v1.MoveFileResponse.Status
+	(DeleteFileResponse_Status)(0),      // 2: dbx.v1.DeleteFileResponse.Status
+	(RestoreRevisionResponse_Status)(0), // 3: dbx.v1.RestoreRevisionResponse.Status
+	(*BlockRef)(nil),                    // 4: dbx.v1.BlockRef
+	(*BlockTransfer)(nil),               // 5: dbx.v1.BlockTransfer
+	(*ListFolderRequest)(nil),           // 6: dbx.v1.ListFolderRequest
+	(*FileEntry)(nil),                   // 7: dbx.v1.FileEntry
+	(*CommitFileRequest)(nil),           // 8: dbx.v1.CommitFileRequest
+	(*CommitFileResponse)(nil),          // 9: dbx.v1.CommitFileResponse
+	(*CreateFolderRequest)(nil),         // 10: dbx.v1.CreateFolderRequest
+	(*CreateFolderResponse)(nil),        // 11: dbx.v1.CreateFolderResponse
+	(*MoveFileRequest)(nil),             // 12: dbx.v1.MoveFileRequest
+	(*MoveFileResponse)(nil),            // 13: dbx.v1.MoveFileResponse
+	(*DeleteFileRequest)(nil),           // 14: dbx.v1.DeleteFileRequest
+	(*DeleteFileResponse)(nil),          // 15: dbx.v1.DeleteFileResponse
+	(*ListChangesRequest)(nil),          // 16: dbx.v1.ListChangesRequest
+	(*ListChangesResponse)(nil),         // 17: dbx.v1.ListChangesResponse
+	(*Change)(nil),                      // 18: dbx.v1.Change
+	(*GetLatestCursorRequest)(nil),      // 19: dbx.v1.GetLatestCursorRequest
+	(*GetLatestCursorResponse)(nil),     // 20: dbx.v1.GetLatestCursorResponse
+	(*ListRevisionsRequest)(nil),        // 21: dbx.v1.ListRevisionsRequest
+	(*ListRevisionsResponse)(nil),       // 22: dbx.v1.ListRevisionsResponse
+	(*Revision)(nil),                    // 23: dbx.v1.Revision
+	(*RestoreRevisionRequest)(nil),      // 24: dbx.v1.RestoreRevisionRequest
+	(*RestoreRevisionResponse)(nil),     // 25: dbx.v1.RestoreRevisionResponse
+	(*ListDeletedRequest)(nil),          // 26: dbx.v1.ListDeletedRequest
+	(*ListDeletedResponse)(nil),         // 27: dbx.v1.ListDeletedResponse
+	(*DeletedEntry)(nil),                // 28: dbx.v1.DeletedEntry
+	nil,                                 // 29: dbx.v1.BlockTransfer.HeadersEntry
 }
 var file_dbx_v1_metadata_proto_depIdxs = []int32{
-	20, // 0: dbx.v1.BlockTransfer.headers:type_name -> dbx.v1.BlockTransfer.HeadersEntry
-	3,  // 1: dbx.v1.FileEntry.blocks:type_name -> dbx.v1.BlockRef
-	3,  // 2: dbx.v1.CommitFileRequest.blocks:type_name -> dbx.v1.BlockRef
+	29, // 0: dbx.v1.BlockTransfer.headers:type_name -> dbx.v1.BlockTransfer.HeadersEntry
+	4,  // 1: dbx.v1.FileEntry.blocks:type_name -> dbx.v1.BlockRef
+	4,  // 2: dbx.v1.CommitFileRequest.blocks:type_name -> dbx.v1.BlockRef
 	0,  // 3: dbx.v1.CommitFileResponse.status:type_name -> dbx.v1.CommitFileResponse.Status
-	4,  // 4: dbx.v1.CommitFileResponse.need:type_name -> dbx.v1.BlockTransfer
+	5,  // 4: dbx.v1.CommitFileResponse.need:type_name -> dbx.v1.BlockTransfer
 	1,  // 5: dbx.v1.MoveFileResponse.status:type_name -> dbx.v1.MoveFileResponse.Status
 	2,  // 6: dbx.v1.DeleteFileResponse.status:type_name -> dbx.v1.DeleteFileResponse.Status
-	17, // 7: dbx.v1.ListChangesResponse.changes:type_name -> dbx.v1.Change
-	3,  // 8: dbx.v1.Change.blocks:type_name -> dbx.v1.BlockRef
-	15, // 9: dbx.v1.MetadataService.ListChanges:input_type -> dbx.v1.ListChangesRequest
-	18, // 10: dbx.v1.MetadataService.GetLatestCursor:input_type -> dbx.v1.GetLatestCursorRequest
-	5,  // 11: dbx.v1.MetadataService.ListFolder:input_type -> dbx.v1.ListFolderRequest
-	7,  // 12: dbx.v1.MetadataService.CommitFile:input_type -> dbx.v1.CommitFileRequest
-	9,  // 13: dbx.v1.MetadataService.CreateFolder:input_type -> dbx.v1.CreateFolderRequest
-	11, // 14: dbx.v1.MetadataService.MoveFile:input_type -> dbx.v1.MoveFileRequest
-	13, // 15: dbx.v1.MetadataService.DeleteFile:input_type -> dbx.v1.DeleteFileRequest
-	16, // 16: dbx.v1.MetadataService.ListChanges:output_type -> dbx.v1.ListChangesResponse
-	19, // 17: dbx.v1.MetadataService.GetLatestCursor:output_type -> dbx.v1.GetLatestCursorResponse
-	6,  // 18: dbx.v1.MetadataService.ListFolder:output_type -> dbx.v1.FileEntry
-	8,  // 19: dbx.v1.MetadataService.CommitFile:output_type -> dbx.v1.CommitFileResponse
-	10, // 20: dbx.v1.MetadataService.CreateFolder:output_type -> dbx.v1.CreateFolderResponse
-	12, // 21: dbx.v1.MetadataService.MoveFile:output_type -> dbx.v1.MoveFileResponse
-	14, // 22: dbx.v1.MetadataService.DeleteFile:output_type -> dbx.v1.DeleteFileResponse
-	16, // [16:23] is the sub-list for method output_type
-	9,  // [9:16] is the sub-list for method input_type
-	9,  // [9:9] is the sub-list for extension type_name
-	9,  // [9:9] is the sub-list for extension extendee
-	0,  // [0:9] is the sub-list for field type_name
+	18, // 7: dbx.v1.ListChangesResponse.changes:type_name -> dbx.v1.Change
+	4,  // 8: dbx.v1.Change.blocks:type_name -> dbx.v1.BlockRef
+	23, // 9: dbx.v1.ListRevisionsResponse.revisions:type_name -> dbx.v1.Revision
+	3,  // 10: dbx.v1.RestoreRevisionResponse.status:type_name -> dbx.v1.RestoreRevisionResponse.Status
+	28, // 11: dbx.v1.ListDeletedResponse.entries:type_name -> dbx.v1.DeletedEntry
+	16, // 12: dbx.v1.MetadataService.ListChanges:input_type -> dbx.v1.ListChangesRequest
+	19, // 13: dbx.v1.MetadataService.GetLatestCursor:input_type -> dbx.v1.GetLatestCursorRequest
+	6,  // 14: dbx.v1.MetadataService.ListFolder:input_type -> dbx.v1.ListFolderRequest
+	8,  // 15: dbx.v1.MetadataService.CommitFile:input_type -> dbx.v1.CommitFileRequest
+	10, // 16: dbx.v1.MetadataService.CreateFolder:input_type -> dbx.v1.CreateFolderRequest
+	12, // 17: dbx.v1.MetadataService.MoveFile:input_type -> dbx.v1.MoveFileRequest
+	14, // 18: dbx.v1.MetadataService.DeleteFile:input_type -> dbx.v1.DeleteFileRequest
+	21, // 19: dbx.v1.MetadataService.ListRevisions:input_type -> dbx.v1.ListRevisionsRequest
+	24, // 20: dbx.v1.MetadataService.RestoreRevision:input_type -> dbx.v1.RestoreRevisionRequest
+	26, // 21: dbx.v1.MetadataService.ListDeleted:input_type -> dbx.v1.ListDeletedRequest
+	17, // 22: dbx.v1.MetadataService.ListChanges:output_type -> dbx.v1.ListChangesResponse
+	20, // 23: dbx.v1.MetadataService.GetLatestCursor:output_type -> dbx.v1.GetLatestCursorResponse
+	7,  // 24: dbx.v1.MetadataService.ListFolder:output_type -> dbx.v1.FileEntry
+	9,  // 25: dbx.v1.MetadataService.CommitFile:output_type -> dbx.v1.CommitFileResponse
+	11, // 26: dbx.v1.MetadataService.CreateFolder:output_type -> dbx.v1.CreateFolderResponse
+	13, // 27: dbx.v1.MetadataService.MoveFile:output_type -> dbx.v1.MoveFileResponse
+	15, // 28: dbx.v1.MetadataService.DeleteFile:output_type -> dbx.v1.DeleteFileResponse
+	22, // 29: dbx.v1.MetadataService.ListRevisions:output_type -> dbx.v1.ListRevisionsResponse
+	25, // 30: dbx.v1.MetadataService.RestoreRevision:output_type -> dbx.v1.RestoreRevisionResponse
+	27, // 31: dbx.v1.MetadataService.ListDeleted:output_type -> dbx.v1.ListDeletedResponse
+	22, // [22:32] is the sub-list for method output_type
+	12, // [12:22] is the sub-list for method input_type
+	12, // [12:12] is the sub-list for extension type_name
+	12, // [12:12] is the sub-list for extension extendee
+	0,  // [0:12] is the sub-list for field type_name
 }
 
 func init() { file_dbx_v1_metadata_proto_init() }
@@ -1536,8 +2273,8 @@ func file_dbx_v1_metadata_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_dbx_v1_metadata_proto_rawDesc), len(file_dbx_v1_metadata_proto_rawDesc)),
-			NumEnums:      3,
-			NumMessages:   18,
+			NumEnums:      4,
+			NumMessages:   26,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

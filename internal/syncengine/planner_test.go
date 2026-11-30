@@ -8,6 +8,7 @@ import (
 
 	"dropboxlike/internal/dbxpath"
 	"dropboxlike/internal/localdb"
+	"dropboxlike/internal/syncignore"
 )
 
 // Tree specs for the tests: "id path hash inode" style, compact.
@@ -235,10 +236,10 @@ func TestPlan(t *testing.T) {
 			synced: []sn{{"d", "/d", true, "", 1}},
 			local:  []ln{{"/d", true, "", 1, false}, {"/d/new", false, "n", 5, false}},
 			want:   []string{"create-folder /d replaces d", "upload /d/new"}},
-		{name: "local folder delete, nothing changed: delete remote deepest first",
+		{name: "local folder delete, nothing changed: one delete of the folder",
 			synced: []sn{{"d", "/d", true, "", 1}, {"x", "/d/x", false, "1", 2}},
 			remote: []rn{{"d", "/d", true, "", 1}, {"x", "/d/x", false, "1", 1}},
-			want:   []string{"delete-remote x", "delete-remote d"}},
+			want:   []string{"delete-remote d"}},
 		{name: "local folder delete vs remote add inside: re-create locally",
 			synced: []sn{{"d", "/d", true, "", 1}, {"x", "/d/x", false, "1", 2}},
 			remote: []rn{{"d", "/d", true, "", 1}, {"x", "/d/x", false, "1", 1}, {"n", "/d/new", false, "n", 9}},
@@ -330,3 +331,100 @@ func TestScheduleMovesOnly(t *testing.T) {
 }
 
 func base() sn { return sn{"f", "/a.txt", false, "v1", 10} }
+
+// TestPlanIgnoreAndExclude covers .syncignore (design.md §7.5) and
+// selective sync (§7.7): left-out entries are never uploaded, fetched or
+// deleted on the server, and excluded ones leave this device.
+func TestPlanIgnoreAndExclude(t *testing.T) {
+	ex := map[string]string{"e": "/ex"}
+	exDir := rn{"e", "/ex", true, "", 1}
+	tests := []struct {
+		name         string
+		rules        string // root .syncignore
+		ignoredLocal []string
+		excluded     map[string]string
+		synced       []sn
+		remote       []rn
+		local        []ln
+		want         []string
+	}{
+		// --- .syncignore ----------------------------------------------------
+		{name: "ignored local file is not uploaded", rules: "*.log", ignoredLocal: []string{"/x.log"}},
+		{name: "ignored remote add is not downloaded", rules: "*.log",
+			remote: []rn{{"r", "/x.log", false, "1", 1}}},
+		{name: "synced then ignored: frozen, never deleted", rules: "*.log", ignoredLocal: []string{"/a.log"},
+			synced: []sn{{"f", "/a.log", false, "1", 10}}, remote: []rn{{"f", "/a.log", false, "1", 1}}},
+		{name: "frozen and modified remotely: still frozen", rules: "*.log", ignoredLocal: []string{"/a.log"},
+			synced: []sn{{"f", "/a.log", false, "1", 10}}, remote: []rn{{"f", "/a.log", false, "2", 5}}},
+		{name: "frozen and deleted remotely: forget, keep the local file", rules: "*.log", ignoredLocal: []string{"/a.log"},
+			synced: []sn{{"f", "/a.log", false, "1", 10}}, want: []string{"forget f"}},
+		{name: "renamed remotely to an ignored name: follow", rules: "*.log",
+			synced: []sn{{"f", "/a.txt", false, "1", 10}}, remote: []rn{{"f", "/a.log", false, "1", 5}},
+			local: []ln{{"/a.txt", false, "1", 10, false}}, want: []string{"move-local f -> /a.log"}},
+		{name: "renamed locally from an ignored name: a new file", rules: "*.log",
+			synced: []sn{{"f", "/a.log", false, "1", 10}}, remote: []rn{{"f", "/a.log", false, "1", 1}},
+			local: []ln{{"/a.txt", false, "1", 10, false}}, want: []string{"upload /a.txt"}},
+		{name: "remote folder delete vs ignored file inside: re-create folder", rules: "*.log",
+			ignoredLocal: []string{"/d/x.log"}, synced: []sn{{"d", "/d", true, "", 1}},
+			local: []ln{{"/d", true, "", 1, false}}, want: []string{"create-folder /d replaces d"}},
+		{name: "local folder delete vs remote file ignored here: re-create locally", rules: "*.log",
+			synced: []sn{{"d", "/d", true, "", 1}},
+			remote: []rn{{"d", "/d", true, "", 1}, {"n", "/d/x.log", false, "1", 3}},
+			want:   []string{"mkdir-local d"}},
+		{name: "remote add where an ignored local folder is", rules: "build/", ignoredLocal: []string{"/build"},
+			remote: []rn{{"r", "/build", false, "1", 1}}},
+
+		// --- selective sync -------------------------------------------------
+		{name: "excluded remote adds are not downloaded", excluded: ex,
+			remote: []rn{exDir, {"y", "/ex/y", false, "1", 1}}},
+		{name: "newly excluded, unchanged: delete local copies only", excluded: ex,
+			synced: []sn{{"e", "/ex", true, "", 50}, {"y", "/ex/y", false, "1", 51}},
+			remote: []rn{exDir, {"y", "/ex/y", false, "1", 1}},
+			local:  []ln{{"/ex", true, "", 50, false}, {"/ex/y", false, "1", 51, false}},
+			want:   []string{"delete-local y", "delete-local e"}},
+		{name: "newly excluded, changed locally: stop tracking, keep the file", excluded: ex,
+			synced: []sn{{"e", "/ex", true, "", 50}, {"y", "/ex/y", false, "1", 51}},
+			remote: []rn{exDir, {"y", "/ex/y", false, "1", 1}},
+			local:  []ln{{"/ex", true, "", 50, false}, {"/ex/y", false, "2", 51, false}},
+			want:   []string{"forget e", "forget y"}},
+		{name: "local leftovers in an excluded folder: conflict copy of the folder", excluded: ex,
+			remote: []rn{exDir, {"y", "/ex/y", false, "1", 1}},
+			local:  []ln{{"/ex", true, "", 50, false}, {"/ex/y", false, "2", 51, false}},
+			want:   []string{"move-local /ex -> /ex" + conflictTag}},
+		{name: "deleted locally while excluded: never deleted on the server", excluded: ex,
+			synced: []sn{{"e", "/ex", true, "", 50}, {"y", "/ex/y", false, "1", 51}},
+			remote: []rn{exDir, {"y", "/ex/y", false, "1", 1}},
+			want:   []string{"forget e", "forget y"}},
+		{name: "excluded folder renamed remotely: still excluded", excluded: ex,
+			synced: []sn{{"e", "/ex", true, "", 50}, {"y", "/ex/y", false, "1", 51}},
+			remote: []rn{{"e", "/ex2", true, "", 7}, {"y", "/ex2/y", false, "1", 1}},
+			local:  []ln{{"/ex", true, "", 50, false}, {"/ex/y", false, "1", 51, false}},
+			want:   []string{"delete-local y", "delete-local e"}},
+		{name: "moved remotely into an excluded folder: leaves this device", excluded: ex,
+			synced: []sn{base()}, remote: []rn{exDir, {"f", "/ex/a.txt", false, "v1", 5}},
+			local: []ln{{"/a.txt", false, "v1", 10, false}}, want: []string{"delete-local f"}},
+		{name: "moved remotely out of an excluded folder: downloaded", excluded: ex,
+			remote: []rn{exDir, {"y", "/y", false, "1", 5}}, want: []string{"download y"}},
+		{name: "local delete of a folder holding an excluded one: re-create locally",
+			excluded: map[string]string{"e": "/p/ex"},
+			synced:   []sn{{"p", "/p", true, "", 1}},
+			remote:   []rn{{"p", "/p", true, "", 1}, {"e", "/p/ex", true, "", 2}, {"z", "/p/ex/z", false, "1", 3}},
+			want:     []string{"mkdir-local p"}},
+		{name: "local move into an excluded folder is not a rename", excluded: ex,
+			synced: []sn{base()}, remote: []rn{exDir, {"f", "/a.txt", false, "v1", 1}},
+			local: []ln{{"/ex", true, "", 50, false}, {"/ex/a.txt", false, "v1", 10, false}},
+			want:  []string{"move-local /ex -> /ex" + conflictTag}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			in := input(tc.synced, tc.remote, tc.local)
+			var m syncignore.Matcher
+			m.Add("/", []byte(tc.rules))
+			in.Ignore, in.IgnoredLocal, in.Excluded = m.Ignored, tc.ignoredLocal, tc.excluded
+			ops, _ := Schedule(Plan(in))
+			if got := describeAll(ops); !slices.Equal(got, tc.want) {
+				t.Errorf("plan:\n  got  %q\n  want %q", got, tc.want)
+			}
+		})
+	}
+}

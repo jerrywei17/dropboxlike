@@ -115,6 +115,16 @@ type PlanInput struct {
 	Synced map[string]localdb.SyncedEntry // by file_id
 	Device string                         // for conflict copy names
 	Now    time.Time
+
+	// Ignore reports whether .syncignore rules leave a path out (design.md
+	// §7.5); nil ignores nothing.
+	Ignore func(path string, isDir bool) bool
+	// IgnoredLocal holds the path_lower of local entries skipped because
+	// of .syncignore (they are not in Local).
+	IgnoredLocal []string
+	// Excluded lists the folders left out by selective sync: file_id →
+	// path when it was excluded (design.md §7.7).
+	Excluded map[string]string
 }
 
 // Plan returns the operations that bring Local and Remote together,
@@ -126,9 +136,11 @@ func Plan(in PlanInput) []Op {
 	p := newPlanner(in)
 	p.claimLocal()
 	p.planIdentities()
+	p.planExcludedDirs()
 	p.planFolderDeletes()
 	p.planRemoteAdds()
 	p.planLocalAdds()
+	p.planExcludedLeftovers()
 	p.resolveMoveTargets()
 	return p.ops
 }
@@ -152,6 +164,10 @@ type planner struct {
 	takenNames   map[string]bool   // conflict copy names chosen in this plan
 	movingOutL   map[string]string // local path_lower → target, for planned local moves
 	movingOutR   map[string]string // file_id → target, for planned remote moves
+	ignoredLocal []string          // sorted path_lower of local entries left out by .syncignore
+	frozen       map[string]bool   // synced file_ids whose Synced path is ignored
+	exclRoots    []string          // path_lower of excluded folders (Remote and Synced paths)
+	exclDirs     []string          // file_ids: synced folders to take off this device
 	ops          []Op
 }
 
@@ -169,7 +185,29 @@ func newPlanner(in PlanInput) *planner {
 		takenNames:   map[string]bool{},
 		movingOutL:   map[string]string{},
 		movingOutR:   map[string]string{},
+		frozen:       map[string]bool{},
 	}
+	p.ignoredLocal = slices.Sorted(slices.Values(in.IgnoredLocal))
+	for id, s := range in.Synced {
+		if p.ignored(s.Path, s.IsDir) {
+			p.frozen[id] = true
+		}
+	}
+	for id, stored := range in.Excluded {
+		r, inR := in.Remote[id]
+		s, inS := in.Synced[id]
+		if inR {
+			p.exclRoots = append(p.exclRoots, dbxpath.Lower(r.Path))
+		}
+		if inS {
+			p.exclRoots = append(p.exclRoots, dbxpath.Lower(s.Path))
+		}
+		if !inR && !inS {
+			p.exclRoots = append(p.exclRoots, dbxpath.Lower(stored))
+		}
+	}
+	slices.Sort(p.exclRoots)
+	p.exclRoots = slices.Compact(p.exclRoots)
 	for k := range in.Local {
 		p.localKeys = append(p.localKeys, k)
 	}
@@ -186,6 +224,33 @@ func newPlanner(in PlanInput) *planner {
 	}
 	sort.Strings(p.remotePaths)
 	return p
+}
+
+func (p *planner) ignored(path string, isDir bool) bool {
+	return p.in.Ignore != nil && p.in.Ignore(path, isDir)
+}
+
+// excluded reports whether path_lower k is in an excluded folder.
+func (p *planner) excluded(k string) bool {
+	for _, r := range p.exclRoots {
+		if dbxpath.IsWithin(k, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasUnder reports whether the sorted keys hold dir's path_lower k
+// itself (if self) or anything strictly under it.
+func hasUnder(keys []string, k string, self bool) bool {
+	if self {
+		if _, found := slices.BinarySearch(keys, k); found {
+			return true
+		}
+	}
+	lo, hi := dbxpath.SubtreeRange(k)
+	i := sort.SearchStrings(keys, lo)
+	return i < len(keys) && keys[i] < hi
 }
 
 // sortedIDs returns map keys ordered by path (then id), for determinism.
@@ -216,7 +281,7 @@ func (p *planner) add(op Op) {
 func (p *planner) claimLocal() {
 	for _, k := range p.localKeys {
 		l := p.in.Local[k]
-		if id, ok := p.syncedByPath[k]; ok && p.in.Synced[id].IsDir == l.IsDir {
+		if id, ok := p.syncedByPath[k]; ok && p.in.Synced[id].IsDir == l.IsDir && !p.frozen[id] {
 			p.claim[id], p.claimedPath[k] = l, id
 		}
 	}
@@ -224,7 +289,7 @@ func (p *planner) claimLocal() {
 	ambiguous := map[uint64]bool{}
 	for _, id := range sortedIDs(p.in.Synced, func(e localdb.SyncedEntry) string { return e.Path }) {
 		ino := p.in.Synced[id].Local.Inode
-		if ino == 0 || p.claim[id] != nil {
+		if ino == 0 || p.claim[id] != nil || p.frozen[id] {
 			continue
 		}
 		if _, dup := byInode[ino]; dup {
@@ -241,6 +306,9 @@ func (p *planner) claimLocal() {
 		if !ok || p.claim[id] != nil || p.in.Synced[id].IsDir != l.IsDir {
 			continue
 		}
+		if p.excluded(k) != p.excluded(dbxpath.Lower(p.in.Synced[id].Path)) {
+			continue // a local move never crosses into or out of an excluded folder
+		}
 		p.claim[id], p.claimedPath[k] = l, id
 	}
 }
@@ -248,13 +316,102 @@ func (p *planner) claimLocal() {
 func (p *planner) planIdentities() {
 	for _, id := range sortedIDs(p.in.Synced, func(e localdb.SyncedEntry) string { return e.Path }) {
 		s := p.in.Synced[id]
-		p.planSynced(id, &s)
-	}
-	for _, id := range sortedIDs(p.in.Remote, func(e localdb.RemoteEntry) string { return e.Path }) {
-		if _, synced := p.in.Synced[id]; !synced {
-			p.remoteAdds = append(p.remoteAdds, id)
+		r, hasR := p.in.Remote[id]
+		switch {
+		case p.frozen[id]:
+			// Ignored since it was synced: both sides stay as they are;
+			// once the server has deleted it there is nothing to track.
+			if !hasR {
+				p.add(Op{Kind: OpForget, FileID: id, Synced: &s})
+			}
+		case p.excluded(dbxpath.Lower(s.Path)) || hasR && p.excluded(dbxpath.Lower(r.Path)):
+			p.planExcluded(id, &s)
+		default:
+			p.planSynced(id, &s)
 		}
 	}
+	for _, id := range sortedIDs(p.in.Remote, func(e localdb.RemoteEntry) string { return e.Path }) {
+		if _, synced := p.in.Synced[id]; synced {
+			continue
+		}
+		r := p.in.Remote[id]
+		k := dbxpath.Lower(r.Path)
+		if p.excluded(k) || p.ignored(r.Path, r.IsDir) || hasUnder(p.ignoredLocal, k, true) {
+			continue // never fetched (design.md §7.5, §7.7)
+		}
+		p.remoteAdds = append(p.remoteAdds, id)
+	}
+}
+
+// planExcluded takes a synced entry in an excluded folder off this
+// device (design.md §7.7). Nothing is ever sent to the server: an
+// unchanged local copy is deleted, a changed one is no longer tracked
+// (it is left over, see planExcludedLeftovers, or uploaded as a new file
+// if it lives outside the excluded folder).
+func (p *planner) planExcluded(id string, s *localdb.SyncedEntry) {
+	l := p.claim[id]
+	switch {
+	case l == nil:
+		p.add(Op{Kind: OpForget, FileID: id, Synced: s})
+	case l.Busy:
+	case l.IsDir:
+		p.exclDirs = append(p.exclDirs, id)
+	case bytes.Equal(l.Hash, s.ContentHash):
+		p.localDoomed[dbxpath.Lower(l.Path)] = true
+		p.add(Op{Kind: OpDeleteLocal, FileID: id, Local: l, Synced: s})
+	default:
+		p.add(Op{Kind: OpForget, FileID: id, Synced: s})
+	}
+}
+
+// planExcludedDirs removes the folders of excluded subtrees that become
+// empty, deepest first; the others are just no longer tracked.
+func (p *planner) planExcludedDirs() {
+	slices.SortFunc(p.exclDirs, func(a, b string) int {
+		pa, pb := p.claim[a].Path, p.claim[b].Path
+		return cmp.Or(cmp.Compare(depth(pb), depth(pa)), cmp.Compare(pa, pb))
+	})
+	for _, id := range p.exclDirs {
+		l, s := p.claim[id], p.in.Synced[id]
+		if p.localSubtreeKept(l.Path) {
+			p.add(Op{Kind: OpForget, FileID: id, Synced: &s})
+			continue
+		}
+		p.localDoomed[dbxpath.Lower(l.Path)] = true
+		p.add(Op{Kind: OpDeleteLocal, FileID: id, Local: l, Synced: &s})
+	}
+}
+
+// planExcludedLeftovers moves a local excluded folder that still holds
+// something this device must keep (new or changed files, ignored ones)
+// out of the way as a conflict copy, so it is uploaded as a new folder
+// instead of being merged into the excluded one (design.md §7.7).
+func (p *planner) planExcludedLeftovers() {
+	for _, k := range p.exclRoots {
+		l, ok := p.in.Local[k]
+		if !ok || p.localDoomed[k] {
+			continue
+		}
+		if l.Busy || p.busyUnder(k) {
+			continue // try again once it settles
+		}
+		if _, claimed := p.claimedPath[k]; claimed {
+			// Its Synced entry is forgotten this round (planExcludedDirs);
+			// the rename must not read as a local move of it.
+			continue
+		}
+		p.add(Op{Kind: OpMoveLocal, To: p.conflictName(l.Path), Local: l})
+	}
+}
+
+func (p *planner) busyUnder(k string) bool {
+	lo, hi := dbxpath.SubtreeRange(k)
+	for i := sort.SearchStrings(p.localKeys, lo); i < len(p.localKeys) && p.localKeys[i] < hi; i++ {
+		if p.in.Local[p.localKeys[i]].Busy {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *planner) remote(id string) (*localdb.RemoteEntry, bool) {
@@ -393,6 +550,9 @@ func (p *planner) remoteSubtreeKept(dir string) bool {
 	i := sort.SearchStrings(p.remotePaths, lo)
 	for ; i < len(p.remotePaths) && p.remotePaths[i] < hi; i++ {
 		id := p.remoteByPath[p.remotePaths[i]]
+		if r := p.in.Remote[id]; p.frozen[id] || p.excluded(p.remotePaths[i]) || p.ignored(r.Path, r.IsDir) {
+			return true // never on this device, so never deleted from it
+		}
 		if to, moving := p.movingOutR[id]; moving && !dbxpath.IsWithin(to, d) {
 			continue
 		}
@@ -407,6 +567,9 @@ func (p *planner) remoteSubtreeKept(dir string) bool {
 // stays there: not being deleted, nor moved out following the server.
 func (p *planner) localSubtreeKept(dir string) bool {
 	d := dbxpath.Lower(dir)
+	if hasUnder(p.ignoredLocal, d, false) {
+		return true // ignored files were never uploaded: never delete them
+	}
 	lo, hi := dbxpath.SubtreeRange(d)
 	i := sort.SearchStrings(p.localKeys, lo)
 	for ; i < len(p.localKeys) && p.localKeys[i] < hi; i++ {
@@ -478,7 +641,7 @@ func (p *planner) dropRecreate(k string, forget bool) {
 func (p *planner) planLocalAdds() {
 	for _, k := range p.localKeys {
 		l := p.in.Local[k]
-		if _, claimed := p.claimedPath[k]; claimed || p.consumed[k] || l.Busy {
+		if _, claimed := p.claimedPath[k]; claimed || p.consumed[k] || l.Busy || p.excluded(k) {
 			continue
 		}
 		if id, taken := p.remoteByPath[k]; taken && !p.remoteDoomed[id] {
@@ -557,7 +720,7 @@ func (p *planner) siblingName(orig, tag string) string {
 		k := dbxpath.Lower(cand)
 		_, inLocal := p.in.Local[k]
 		_, inRemote := p.remoteByPath[k]
-		if !inLocal && !inRemote && !p.takenNames[k] {
+		if !inLocal && !inRemote && !p.takenNames[k] && !hasUnder(p.ignoredLocal, k, true) {
 			p.takenNames[k] = true
 			return cand
 		}
@@ -566,8 +729,9 @@ func (p *planner) siblingName(orig, tag string) string {
 
 // Schedule orders a plan for execution (design.md §7.8). If it contains
 // moves, only local deletes, folder creations and the outermost moves
-// run this round, so the next plan sees settled paths. Otherwise: deletes (deepest first),
-// forgets, folder creations (shallowest first), then transfers.
+// run this round, so the next plan sees settled paths. Otherwise: deletes
+// (deepest first; server deletes inside a deleted folder are left to the
+// folder's), forgets, folder creations (shallowest first), then transfers.
 func Schedule(ops []Op) (run []Op, movesOnly bool) {
 	var moves []Op
 	for _, o := range ops {
@@ -612,7 +776,7 @@ func Schedule(ops []Op) (run []Op, movesOnly bool) {
 			}
 		}
 	} else {
-		run = append(run, ops...)
+		run = collapseRemoteDeletes(ops)
 	}
 	slices.SortStableFunc(run, func(a, b Op) int {
 		if c := cmp.Compare(rank(a), rank(b)); c != 0 {
@@ -625,6 +789,34 @@ func Schedule(ops []Op) (run []Op, movesOnly bool) {
 		return cmp.Or(cmp.Compare(da, db), cmp.Compare(dbxpath.Lower(a.Path()), dbxpath.Lower(b.Path())))
 	})
 	return run, movesOnly
+}
+
+// collapseRemoteDeletes drops server deletes of entries whose folder is
+// deleted on the server too: one DeleteFile for the top folder takes the
+// whole subtree and keeps it together in the trash (design.md §6.7). The
+// folder delete carries the round's cursor, so the server refuses it if
+// anything inside changed meanwhile (§6.4).
+func collapseRemoteDeletes(ops []Op) []Op {
+	var dirs []string
+	for _, o := range ops {
+		if o.Kind == OpDeleteRemote && o.Remote.IsDir {
+			dirs = append(dirs, dbxpath.Lower(o.Remote.Path))
+		}
+	}
+	if len(dirs) == 0 {
+		return slices.Clone(ops)
+	}
+	out := make([]Op, 0, len(ops))
+	for _, o := range ops {
+		if o.Kind == OpDeleteRemote {
+			k := dbxpath.Lower(o.Remote.Path)
+			if slices.ContainsFunc(dirs, func(d string) bool { return k != d && dbxpath.IsWithin(k, d) }) {
+				continue
+			}
+		}
+		out = append(out, o)
+	}
+	return out
 }
 
 // hasMovingAncestor reports whether a folder above m's source is being

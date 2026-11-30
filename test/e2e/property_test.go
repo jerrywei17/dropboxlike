@@ -20,8 +20,13 @@ import (
 // must converge to identical trees without losing content.
 //
 // "Without losing content": every content ever written is in the final
-// tree, unless some device overwrote or deleted a file while it held that
-// content (the user discarding what they saw). Conflicts must keep both.
+// tree of some device, unless some device overwrote or deleted a file
+// while it held that content (the user discarding what they saw).
+// Conflicts must keep both.
+//
+// A shared .syncignore leaves *.log out (design.md §7.5): those files are
+// never synced, so devices are compared without them, but they must not
+// be lost either.
 //
 // DBX_PROPERTY_SEEDS=n runs more seeds (default 6); DBX_PROPERTY_SEED=k
 // reruns seed k alone.
@@ -64,6 +69,8 @@ func runProperty(t *testing.T, seed uint64, devs []*device, steps int) {
 			t.Logf("seed %d, operations:\n  %s", seed, strings.Join(log, "\n  "))
 		}
 	}()
+	devs[0].write(".syncignore", "*.log\n")
+	settleApproving(t, devs...)
 	for range steps {
 		d := devs[w.rng.IntN(len(devs))]
 		if op := w.step(d); op != "" {
@@ -72,14 +79,21 @@ func runProperty(t *testing.T, seed uint64, devs []*device, steps int) {
 	}
 	log = append(log, "settle")
 	settleApproving(t, devs...)
-	assertSame(t, devs...)
+	want := synced(snapshot(t, devs[0].root))
+	for _, d := range devs[1:] {
+		if got := synced(snapshot(t, d.root)); !equalMaps(got, want) {
+			t.Fatalf("%s and %s differ:\n  %s: %v\n  %s: %v", devs[0].name, d.name, devs[0].name, snapKeys(want), d.name, snapKeys(got))
+		}
+	}
 
 	final := map[string]bool{}
 	conflicts := 0
-	for k, c := range snapshot(t, devs[0].root) {
-		final[c] = true
-		if strings.Contains(k, "衝突副本") {
-			conflicts++
+	for _, d := range devs {
+		for k, c := range snapshot(t, d.root) {
+			final[c] = true
+			if strings.Contains(k, "衝突副本") && d == devs[0] {
+				conflicts++
+			}
 		}
 	}
 	t.Logf("%d steps, %d contents written, %d entries at the end, %d conflict copies",
@@ -89,6 +103,17 @@ func runProperty(t *testing.T, seed uint64, devs []*device, steps int) {
 			t.Errorf("content %q was lost", c)
 		}
 	}
+}
+
+// synced drops the entries .syncignore leaves out (*.log).
+func synced(snap map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range snap {
+		if !strings.HasSuffix(k, ".log") {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // settleApproving is settle, approving paused mass deletes like a user
@@ -143,7 +168,7 @@ func settleApproving(t *testing.T, devs ...*device) {
 
 var (
 	propDirs  = []string{"", "a/", "b/", "a/c/"}
-	propNames = []string{"x.txt", "y.txt", "z"}
+	propNames = []string{"x.txt", "y.txt", "z", "w.log"}
 )
 
 func (w *world) content() string {
@@ -165,6 +190,9 @@ func (w *world) randomPath() string {
 // list returns the files and folders on a device, sorted.
 func list(t *testing.T, root string) (files, dirs []string) {
 	for k := range snapshot(t, root) {
+		if k == ".syncignore" {
+			continue // the rules stay fixed
+		}
 		if strings.HasSuffix(k, "/") {
 			dirs = append(dirs, strings.TrimSuffix(k, "/"))
 		} else {

@@ -25,6 +25,14 @@ service MetadataService {
   rpc MoveFile(MoveFileRequest) returns (MoveFileResponse);
   // DeleteFile deletes a file, or a folder with everything under it.
   rpc DeleteFile(DeleteFileRequest) returns (DeleteFileResponse);
+  // ListRevisions lists a file's revisions, newest first (design.md §6.7).
+  rpc ListRevisions(ListRevisionsRequest) returns (ListRevisionsResponse);
+  // RestoreRevision makes an old revision of a file current again, or
+  // brings a deleted file or folder back from the trash (§6.7).
+  rpc RestoreRevision(RestoreRevisionRequest) returns (RestoreRevisionResponse);
+  // ListDeleted lists the trash: entries deleted in the last 30 days,
+  // one per delete (a deleted folder, not its contents), newest first.
+  rpc ListDeleted(ListDeletedRequest) returns (ListDeletedResponse);
 }
 
 // BlockRef identifies one content-defined block: SHA-256 of its bytes.
@@ -124,6 +132,11 @@ message DeleteFileRequest {
   int64 ns_id = 1;
   string file_id = 2;
   int64 parent_rev = 3;
+  // Folders only, optional: the journal seq the caller's view of the
+  // subtree is from. If anything in the subtree was written after it,
+  // the delete is a CONFLICT, so a change the caller has not seen is
+  // never deleted along with the folder (design.md §6.4).
+  int64 cursor = 4;
 }
 
 message DeleteFileResponse {
@@ -179,4 +192,86 @@ message GetLatestCursorRequest {
 
 message GetLatestCursorResponse {
   int64 cursor = 1;
+}
+
+message ListRevisionsRequest {
+  int64 ns_id = 1;
+  // Either file_id (live or deleted), or the path of a live file.
+  string file_id = 2;
+  string path = 3;
+  // Default and maximum 1000.
+  int32 limit = 4;
+}
+
+message ListRevisionsResponse {
+  string file_id = 1;
+  string path = 2;
+  bool deleted = 3;
+  int64 latest_rev = 4;
+  // Newest first.
+  repeated Revision revisions = 5;
+}
+
+message Revision {
+  int64 rev = 1;
+  // Journal op that produced it: add | modify | move | restore.
+  string op = 2;
+  int64 size = 3;
+  bytes content_hash = 4;
+  int64 client_mtime_unix_ms = 5;
+  int64 created_unix_ms = 6;
+  // Name of the device that wrote it; empty if unknown.
+  string device_name = 7;
+}
+
+message RestoreRevisionRequest {
+  int64 ns_id = 1;
+  string file_id = 2;
+  // Revision to restore; 0 means the latest one. Ignored for folders.
+  int64 rev = 3;
+  // Must equal the entry's latest_rev (a delete does not change it).
+  int64 parent_rev = 4;
+  // Deleted entries only: where to restore to (default: where it was).
+  string path = 5;
+}
+
+message RestoreRevisionResponse {
+  enum Status {
+    OK = 0;
+    // parent_rev is stale or the target path is taken; see latest_rev.
+    CONFLICT = 1;
+    QUOTA_EXCEEDED = 2;
+  }
+  Status status = 1;
+  // The new latest_rev of the entry.
+  int64 rev = 2;
+  string path = 3;
+  // Entries brought back (a folder counts its contents too); 0 if the
+  // revision was already current.
+  int32 restored = 4;
+  int64 latest_rev = 5;
+}
+
+message ListDeletedRequest {
+  int64 ns_id = 1;
+  // Only entries that were under this folder; default "/".
+  string path = 2;
+  // Default and maximum 1000.
+  int32 limit = 3;
+}
+
+message ListDeletedResponse {
+  // Newest first.
+  repeated DeletedEntry entries = 1;
+}
+
+message DeletedEntry {
+  string file_id = 1;
+  string path = 2;
+  bool is_dir = 3;
+  int64 size = 4;
+  int64 latest_rev = 5;
+  int64 deleted_unix_ms = 6;
+  // Entries removed by the same delete, including this one.
+  int32 entries = 7;
 }

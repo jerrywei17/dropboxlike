@@ -31,18 +31,21 @@ type fileRow struct {
 	Deleted     bool
 	ContentHash []byte // nil for folders
 	Size        int64
+	DeletedAt   *time.Time
+	DeletedSeq  int64 // delete batch (design.md §6.7); 0 if never deleted
 }
 
 const fileRowSelect = `
 	SELECT f.file_id, f.path, f.path_lower, f.is_dir, coalesce(f.latest_rev, 0), f.is_deleted,
-	       r.content_hash, coalesce(r.size, 0)
+	       r.content_hash, coalesce(r.size, 0), f.deleted_at, coalesce(f.deleted_seq, 0)
 	FROM files f
 	LEFT JOIN file_revisions r ON r.ns_id = f.ns_id AND r.file_id = f.file_id AND r.rev = f.latest_rev
 	WHERE f.ns_id = $1 AND `
 
 func scanFileRow(row pgx.Row) (*fileRow, error) {
 	var f fileRow
-	err := row.Scan(&f.FileID, &f.Path, &f.PathLower, &f.IsDir, &f.LatestRev, &f.Deleted, &f.ContentHash, &f.Size)
+	err := row.Scan(&f.FileID, &f.Path, &f.PathLower, &f.IsDir, &f.LatestRev, &f.Deleted, &f.ContentHash, &f.Size,
+		&f.DeletedAt, &f.DeletedSeq)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

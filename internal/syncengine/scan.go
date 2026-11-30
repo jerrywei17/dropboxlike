@@ -9,6 +9,7 @@ import (
 
 	"dropboxlike/internal/dbxpath"
 	"dropboxlike/internal/localdb"
+	"dropboxlike/internal/syncignore"
 	"dropboxlike/internal/transfer"
 )
 
@@ -21,6 +22,16 @@ type scanResult struct {
 	local   map[string]*LocalNode // by path_lower
 	busy    bool                  // some file changed while hashed
 	skipped int                   // unsupported or unreadable entries
+	ignore  *syncignore.Matcher   // rules of every .syncignore seen
+	ignored []string              // path_lower of entries left out by .syncignore
+}
+
+// loadIgnore adds the .syncignore of folder dir (namespace path) at abs.
+func loadIgnore(m *syncignore.Matcher, dir, abs string) {
+	b, err := os.ReadFile(filepath.Join(abs, syncignore.FileName))
+	if err == nil {
+		m.Add(dir, b)
+	}
 }
 
 func statOf(abs string, info fs.FileInfo) localdb.Stat {
@@ -40,9 +51,10 @@ func (e *Engine) scan() (scanResult, error) {
 	if err != nil {
 		return scanResult{}, err
 	}
-	res := scanResult{local: map[string]*LocalNode{}}
+	res := scanResult{local: map[string]*LocalNode{}, ignore: &syncignore.Matcher{}}
 	put := map[string]localdb.IndexEntry{}
 	now := e.now()
+	loadIgnore(res.ignore, dbxpath.Root, e.Root)
 
 	err = filepath.WalkDir(e.Root, func(abs string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -81,6 +93,15 @@ func (e *Engine) scan() (scanResult, error) {
 			return skip()
 		}
 		k := dbxpath.Lower(p)
+		if res.ignore.IgnoredHere(p, d.IsDir()) {
+			// Left out by .syncignore (design.md §7.5); folders above
+			// were checked when the walk entered them.
+			res.ignored = append(res.ignored, k)
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if _, dup := res.local[k]; dup {
 			// Differs only in case from an entry seen before (§7.4).
 			return skip()
@@ -98,6 +119,7 @@ func (e *Engine) scan() (scanResult, error) {
 		n := &LocalNode{Path: p, IsDir: d.IsDir(), Stat: statOf(abs, info)}
 		res.local[k] = n
 		if n.IsDir {
+			loadIgnore(res.ignore, p, abs)
 			return nil
 		}
 		if c, ok := idx[k]; ok && c.Stat == n.Stat {

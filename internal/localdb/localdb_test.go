@@ -1,6 +1,7 @@
 package localdb
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
 )
@@ -137,5 +138,57 @@ func TestIndexMoveTree(t *testing.T) {
 	}
 	if _, ok := idx["/d/a"]; ok {
 		t.Fatal("old key kept")
+	}
+}
+
+// TestUpgradeFromV1: an M2 state database gains the excluded table and
+// keeps its data.
+func TestUpgradeFromV1(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	raw, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(schema + `INSERT INTO meta VALUES ('cursor', '7'); PRAGMA user_version = 1;`); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if n, _, _ := db.GetInt(KeyCursor); n != 7 {
+		t.Fatalf("cursor lost: %d", n)
+	}
+	if ex, err := db.Excluded(); err != nil || len(ex) != 0 {
+		t.Fatalf("excluded after upgrade: %v %v", ex, err)
+	}
+}
+
+func TestExcludedAndControl(t *testing.T) {
+	db := open(t)
+	seq := func() string { v, _ := db.Get(KeyControlSeq); return v }
+	if err := db.SetExcluded("id1", "/a", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetExcluded("id2", "/b", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetExcluded("id1", "", false); err != nil {
+		t.Fatal(err)
+	}
+	ex, err := db.Excluded()
+	if err != nil || len(ex) != 1 || ex["id2"] != "/b" {
+		t.Fatalf("excluded = %v %v", ex, err)
+	}
+	if seq() != "3" {
+		t.Errorf("control seq %q after three changes", seq())
+	}
+	if err := db.SetControl(KeyApprovedDeletes, "5"); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := db.Get(KeyApprovedDeletes); v != "5" || seq() != "4" {
+		t.Errorf("approved %q, control seq %q", v, seq())
 	}
 }

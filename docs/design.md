@@ -283,6 +283,7 @@ CREATE TABLE files (
     latest_rev     BIGINT,
     is_deleted     BOOLEAN NOT NULL DEFAULT false,
     deleted_at     TIMESTAMPTZ,
+    deleted_seq    BIGINT,                 -- 刪除批次：該次 DeleteFile 最上層項目的 journal seq（M3，§6.7）
     PRIMARY KEY (ns_id, file_id)
 ) PARTITION BY HASH (ns_id);
 
@@ -428,6 +429,7 @@ sequenceDiagram
 | 新檔案（無 `file_id`）但路徑上已有內容相同的檔案 | 回 OK 與既有的 `file_id` / rev（讓重送冪等） | 完成 |
 | 本地修改 vs 遠端刪除 | 回 `CONFLICT {deleted}` | 修改勝出：以新檔案重新上傳到原路徑 |
 | 本地刪除 vs 遠端修改 | 回 `CONFLICT` | 修改勝出：放棄刪除，下載遠端版本 |
+| 本地刪資料夾 vs 遠端在資料夾內修改 / 新增（客戶端還沒看到） | `DeleteFile` 帶客戶端的 `cursor`，子樹中有 `latest_rev > cursor` 的項目 → `CONFLICT`（M3） | 下一輪拉到變更後重新規劃：資料夾保留，被修改的項目留下 |
 | 兩邊都新增同路徑 | 唯一索引衝突 → `CONFLICT` | 後到者成為衝突副本 |
 | 兩邊改名到同一路徑 | 同上 | 後到者改名為衝突副本 |
 
@@ -470,9 +472,10 @@ service MetadataService {   // 其餘服務都要 `authorization: Bearer <access
   rpc CommitFile(CommitFileRequest)   returns (CommitFileResponse);
   rpc CreateFolder(CreateFolderRequest) returns (CreateFolderResponse); // 已存在同名資料夾時冪等回傳
   rpc MoveFile(MoveFileRequest)       returns (MoveFileResponse);
-  rpc DeleteFile(DeleteFileRequest)   returns (DeleteFileResponse);    // 資料夾會連同子孫一起刪
-  rpc ListRevisions(ListRevisionsRequest) returns (ListRevisionsResponse);       // M3
-  rpc RestoreRevision(RestoreRevisionRequest) returns (CommitFileResponse);      // M3
+  rpc DeleteFile(DeleteFileRequest)   returns (DeleteFileResponse);    // 資料夾會連同子孫一起刪；可帶 cursor（§6.4）
+  rpc ListRevisions(ListRevisionsRequest) returns (ListRevisionsResponse);       // M3，§6.7
+  rpc RestoreRevision(RestoreRevisionRequest) returns (RestoreRevisionResponse); // M3：還原舊版本 / 從回收站救回
+  rpc ListDeleted(ListDeletedRequest) returns (ListDeletedResponse);             // M3：回收站
 }
 
 service BlockService {
@@ -535,6 +538,37 @@ message CommitFileResponse {
   int64  latest_rev = 5;           // CONFLICT 時回傳（0 表示已被刪除）
 }
 message BlockTransfer { bytes hash = 1; string method = 2; string url = 3; map<string, string> headers = 4; }
+
+// M3：版本歷史與回收站（§6.7）
+message ListRevisionsRequest { int64 ns_id = 1; string file_id = 2; string path = 3; int32 limit = 4; } // file_id，或存在中檔案的 path
+message ListRevisionsResponse {
+  string file_id = 1; string path = 2; bool deleted = 3; int64 latest_rev = 4;
+  repeated Revision revisions = 5;      // 由新到舊
+}
+message Revision {
+  int64 rev = 1; string op = 2;         // 產生此版本的 journal op：add | modify | move | restore
+  int64 size = 3; bytes content_hash = 4; int64 client_mtime_unix_ms = 5;
+  int64 created_unix_ms = 6; string device_name = 7;
+}
+message RestoreRevisionRequest {
+  int64 ns_id = 1; string file_id = 2;
+  int64 rev = 3;          // 要還原的版本；0 = 最後一版（從回收站救回時常用）；資料夾忽略
+  int64 parent_rev = 4;   // 必須等於目前 latest_rev（刪除不改 latest_rev）
+  string path = 5;        // 只用於已刪除的項目：還原到這裡（預設原路徑）
+}
+message RestoreRevisionResponse {
+  enum Status { OK = 0; CONFLICT = 1; QUOTA_EXCEEDED = 2; }
+  Status status = 1; int64 rev = 2; string path = 3;
+  int32 restored = 4;     // 還原的項目數（資料夾含子孫）
+  int64 latest_rev = 5;   // CONFLICT 時
+}
+message ListDeletedRequest  { int64 ns_id = 1; string path = 2; int32 limit = 3; }  // path 下的回收站，預設 "/"
+message ListDeletedResponse { repeated DeletedEntry entries = 1; }                  // 由新到舊
+message DeletedEntry {
+  string file_id = 1; string path = 2; bool is_dir = 3; int64 size = 4;
+  int64 latest_rev = 5; int64 deleted_unix_ms = 6;
+  int32 entries = 7;      // 同一次刪除的項目數（資料夾含子孫）
+}
 ```
 
 **首次同步 / full resync**：先 `GetLatestCursor` 取得 c0，再 `ListFolder("/", recursive)` 建立 Remote tree，然後從 c0 起拉 `ListChanges`。列舉期間發生的變更會被重放一次；因為每筆 Change 都帶該檔案的完整狀態且依 seq 順序套用，重放後的結果與伺服器一致。
@@ -550,6 +584,22 @@ message BlockTransfer { bytes hash = 1; string method = 2; string url = 3; map<s
 {"type": "ping"}
 {"type": "reconnect"}   // 伺服器即將關閉
 ```
+
+### 6.7 版本歷史與回收站（M3）
+
+刪除與修改都不會真的丟掉內容：`file_revisions` 保留每一個版本，刪除只把 `files` 標成 `is_deleted`。版本歷史與回收站都建立在這兩點上。
+
+- **`ListRevisions`**：列出一個檔案（含已刪除的）的所有版本，由新到舊；每筆附上產生它的 journal op。移動也會產生 revision（§5.3），內容與前一版相同、op 為 `move`。
+- **`RestoreRevision`**（所有還原都走這支，必帶 `parent_rev` = 目前 `latest_rev`，不符回 `CONFLICT`）：
+  - **存在中的檔案**：新增一筆沿用舊版 blocklist 與 `block_owner_id` 的 revision（§4.2），journal op `restore`，block refcount +1。要還原的版本內容與目前相同時不產生新版本（冪等）。`path` 必須為空或等於目前路徑。
+  - **已刪除的檔案**（從回收站救回）：`file_id` 不變，以新 revision（op `restore`）復活到 `path`（預設原路徑）。路徑上已有其他存在中的項目 → `CONFLICT`，客戶端可改指定 `path`。缺少的祖先資料夾：同路徑有已刪除的資料夾就一併救回（op `restore`，只救資料夾本身），否則新建（op `add`）。
+  - **已刪除的資料夾**：救回資料夾本身，以及**同一次刪除**（相同 `deleted_seq`）中仍在回收站的所有子孫，子孫路徑跟著資料夾的新位置改寫；每個項目各寫一筆 journal `restore`。先前單獨救回過的子孫不受影響。
+  - 救回的檔案計入配額，超過回 `QUOTA_EXCEEDED`。
+- **`deleted_seq`**：`DeleteFile` 先刪子孫（深者先）再刪最上層，最上層那筆 journal 的 seq 就是整批的 `deleted_seq`，同一次刪除的所有列都記這個值。「最上層」= `journal(ns_id, deleted_seq).file_id` 等於自己。
+- **`ListDeleted`**（回收站）：列出 path 底下 **30 天內**刪除、目前仍是刪除狀態的項目，只列每次刪除的最上層（刪資料夾只列資料夾，附上整批項目數），由新到舊。指定一個已刪除資料夾的路徑時，列出它當時的內容（用來單獨救回資料夾裡的某個檔案）。超過 30 天的項目不再列出，也不能還原（`FailedPrecondition`）。
+- **保留期**：回收站 30 天（§14 R8）。歷史版本目前全部保留；過期版本清理與 block GC 由 M5 的 worker 負責（§10.3），屆時版本歷史也以 30 天為界（目前版本永遠保留）。
+- 客戶端透過 journal 收到 `restore`，與 `add` / `modify` 一樣套用（下載內容、建資料夾），同步引擎不需要特別處理。
+- 客戶端指令：`client history PATH`、`client restore PATH REV`、`client trash [PATH]`、`client undelete PATH [--to PATH]`（救回該路徑最近一次刪除的項目）。
 
 ---
 
@@ -619,9 +669,17 @@ Planner 對每個 `file_id`（或路徑）做三方比對：
 
 ### 7.5 忽略規則
 
-- 內建忽略：`.DS_Store`、`Thumbs.db`、`desktop.ini`、`~$*`（Office 暫存）、`*.tmp`、`.sync-tmp/`。
-- 使用者可在任一資料夾放 `.syncignore`（gitignore 語法）。
-- 忽略的檔案不上傳，但 `.syncignore` 本身會同步。
+- 內建忽略：`.DS_Store`、`Thumbs.db`、`desktop.ini`、`~$*`（Office 暫存）、`*.tmp`、`.sync-tmp/`。它們被視為垃圾：不同步，資料夾被刪時一併清掉。
+- 使用者可在任一資料夾放 `.syncignore`（gitignore 語法，M3 實作於 `internal/syncignore`），規則作用於該資料夾以下：
+  - 支援 `#` 註解、`!` 反向、`\` 跳脫、開頭或中間有 `/` 即錨定在該資料夾、結尾 `/` 只配資料夾、`*`、`?`、`[...]`、`**`。後面的規則優先；深層資料夾的 `.syncignore` 優先於上層。
+  - 與 git 相同，被忽略的資料夾不會往下看，裡面的項目無法再用 `!` 加回。
+  - **比對不分大小寫**：伺服器以 `path_lower` 判斷唯一性，規則在每個平台都要得到相同結果。
+  - `.syncignore` 本身永遠同步、不能被忽略。規則以**本地磁碟上**的 `.syncignore` 為準，從伺服器下載下來之後才生效。
+- 被忽略的路徑在三棵樹中都「凍結」，同步引擎不碰它（M3 完成標準：不上傳、不被刪除）：
+  - 本地被忽略的項目不上傳；伺服器上符合規則、本裝置沒同步過的項目不下載。
+  - 已同步的項目（以 Synced 路徑判斷）後來變成被忽略：兩邊都保持原狀，不上傳、不下載、不刪除。遠端已刪除時只忘記它的 Synced 紀錄，本地檔案留著。
+  - 遠端把已同步的項目改名成被忽略的名稱：本地跟著改名，之後凍結。
+  - 資料夾刪除（§7.8）：本地資料夾裡被忽略的內容算「要保留」，所以遠端刪掉資料夾時本地資料夾保留、在伺服器重建；本地刪資料夾時，伺服器上被本裝置忽略的子孫也算「要保留」，資料夾在本地重建。本地刪除資料夾時只清除內建垃圾檔，絕不刪除被 `.syncignore` 忽略的檔案（它們從未上傳，刪了就真的沒了）。
 
 ### 7.6 傳輸
 
@@ -634,17 +692,34 @@ Planner 對每個 `file_id`（或路徑）做三方比對：
 
 被排除的資料夾仍存在於 Remote tree 中（標記 `excluded`），Planner 對其子項不產生下載動作；若本地出現同名資料夾，改名為衝突副本以避免意外合併。
 
+M3 實作：
+
+- 指令：`client exclude REMOTE_DIR`、`client include REMOTE_DIR`、`client excluded`（列出）。排除清單存在 state.db 的 `excluded` 表（file_id、設定時的路徑），以 **file_id** 記錄，遠端改名或移動時排除範圍跟著走。只能排除伺服器上存在的資料夾。
+- **排除範圍**：每個排除資料夾在 Remote tree 與 Synced tree 中的路徑（兩者可能因改名而不同）以及它們底下的一切。Remote 已沒有該資料夾（被刪了）時以設定時的路徑為準。
+- Planner 規則（排除範圍內的項目不走一般的三方比對）：
+  - 遠端新增在範圍內 → 不下載、不建資料夾。伺服器上的項目**永遠不會**因排除而被刪除或移動。
+  - 已同步、Synced 或 Remote 路徑在範圍內的項目（「移出本機」）：本地不存在 → 忘記 Synced；本地內容與 Synced 相同 → 刪除本地副本並忘記 Synced（`delete-local`，不送伺服器，不計入大量刪除保護）；資料夾等底下全部清空後才 `rmdir`；本地內容有改變 → 只忘記 Synced，本地檔案成為未同步的本地資料（見下一條）。
+  - 範圍內剩下的本地內容（未同步的新增、上述改變過的檔案、被 `.syncignore` 忽略的檔案）：把本地的排除資料夾整個改名為衝突副本，下一輪當成新資料夾上傳，不與伺服器上的排除資料夾合併。
+  - 以 inode 判定本地移動時，不跨越排除範圍（範圍內的本地項目不會被當成範圍外 Synced 項目的新位置）。
+  - 資料夾刪除（§7.8）：伺服器上排除範圍內的項目算「要保留」——在本地刪掉包含排除資料夾的上層資料夾，不會刪掉伺服器上的排除資料夾，上層資料夾會在本地重建（排除的部分仍不下載）。
+- `include` 之後，範圍內的項目變回一般的遠端新增，下一輪下載。
+- 設定變更（exclude / include / approve-deletes / reject-deletes）寫入 state.db 的 `control_seq`，執行中的 daemon 每 2 秒檢查一次，變了就立即排一輪。
+
 ---
 
-### 7.8 同步循環（M2 實作）
+### 7.8 同步循環（M2 實作，M3 擴充）
 
 daemon（`client sync LOCAL_DIR`）以「同步輪次」為單位運作，每輪都從實際狀態重新規劃，所以任何一步失敗或被搶先，下一輪自然修正：
 
 1. **檢查同步根目錄**：根目錄必須存在，且其 inode / device（Windows 為 volume serial + file index）與第一次同步時記錄的相同；否則停止同步（§7.2）。
 2. **拉取遠端**：`ListChanges` 直到 `has_more=false`，依序套用到 Remote tree（`reset` 時走 full resync，見 §6.6）。
-3. **掃描本地**：stat 整棵樹（忽略 §7.5 內建規則與 symlink），以 `size + mtime + inode` 命中雜湊快取，只對有變動的檔案重新分塊。分塊前後 stat 不同的檔案視為「寫入中」（busy），本輪不對它做任何動作，稍後再排一輪；「穩定」由 watcher 的 500 ms debounce 保證。mtime 距今 2 秒內的檔案不寫入雜湊快取（下一輪重算），避免 mtime 粒度內的第二次寫入被快取蓋掉。*（M2 每輪 stat 全樹；watcher 事件只用來觸發輪次。檔案數很大時再改為只重掃事件所在子樹。）*
-4. **Planner**（純函式，表格驅動測試）：見下方規則。
+3. **掃描本地**：stat 整棵樹（略過 §7.5 的內建規則、`.syncignore` 與 symlink；被 `.syncignore` 忽略的項目另外記下，供資料夾刪除判斷「要保留」），以 `size + mtime + inode` 命中雜湊快取，只對有變動的檔案重新分塊。分塊前後 stat 不同的檔案視為「寫入中」（busy），本輪不對它做任何動作，稍後再排一輪；「穩定」由 watcher 的 500 ms debounce 保證。mtime 距今 2 秒內的檔案不寫入雜湊快取（下一輪重算），避免 mtime 粒度內的第二次寫入被快取蓋掉。*（M2 每輪 stat 全樹；watcher 事件只用來觸發輪次。檔案數很大時再改為只重掃事件所在子樹。）*
+4. **Planner**（純函式，表格驅動測試）：見下方規則。被忽略（§7.5）與排除（§7.7）的項目先分出來各自處理，其餘才走三方比對。
 5. **大量刪除保護**：計畫中**要送到伺服器的刪除**（每個項目各算一次）> 1,000，或 ≥ 50 且 > 已同步項目的 25%，就暫停這些刪除（其餘動作照常），直到使用者執行 `client approve-deletes`。比例規則設下限 50，避免小資料夾刪幾個檔就暫停。另外，本地整棵樹是空的而 Synced tree 不是空的時，任何遠端刪除都要確認（根目錄被刪掉再建立時可能沿用同一個 inode，身分檢查抓不到）。只計算「本地 → 伺服器」的刪除：誤刪與掛載點消失都發生在本地；從伺服器套用到本地的刪除，伺服器仍保留版本可復原。
+   **確認流程（M3）**：暫停時把數量與最多 20 個路徑樣本記在 state.db（`pending_deletes`、`pending_delete_paths`），`client sync` 印出提示，`client status` 列出樣本。使用者二選一：
+   - `client approve-deletes`：允許「目前這麼多個」刪除，下一輪照刪（數量變多就要重新確認）。
+   - `client reject-deletes`：不刪伺服器上的東西，改為忘記這些項目的 Synced 紀錄；下一輪它們成為「遠端新增、本地沒有」而被下載回本地。
+   之後只要某一輪沒有觸發保護，未用掉的核准 / 拒絕一律作廢，避免舊的核准放行之後另一次大量刪除。
 6. **執行**：若計畫含移動，本輪只執行本地刪除、建資料夾和最上層的移動（祖先也在同方向移動的子項略過），然後立即開下一輪。本地刪除可能騰出移動的目標；**伺服器端刪除要等到下一輪**，因為刪資料夾會連整個子樹一起刪，而子項可能正要在這一輪移出去。沒有移動時依序執行刪除（深者先）→ 建資料夾（淺者先）→ 檔案上傳 / 下載。每個動作成功後立即更新 Synced tree。
 
 **本地項目的身分**（Local tree 沒有 file_id）：先以路徑對應 Synced tree（同路徑、同類型）；剩下的以 inode 對應「原路徑已不存在」的 Synced 項目，視為本地移動。編輯器「寫暫存檔再 rename 覆蓋」會換 inode，但路徑沒變，仍依路徑對應為修改。
@@ -662,13 +737,13 @@ daemon（`client sync LOCAL_DIR`）以「同步輪次」為單位運作，每輪
 | 無 | — | 有 | 遠端新增：本地同路徑沒東西就下載 / 建資料夾；同路徑同內容（或都是資料夾）就直接記入 Synced；不同就把本地的改名為衝突副本再下載 |
 | 無 | 有（未對應） | — | 本地新增：上傳 / `CreateFolder` |
 
-- **資料夾刪除**：資料夾在一邊被刪、另一邊仍有「要保留」的子孫（被修改、新增或要下載的項目）時，資料夾不刪，改為在刪除的那一邊重建；否則遠端只對最上層資料夾呼叫一次 `DeleteFile`，本地則由深到淺逐一刪除、只 `rmdir` 空資料夾（內建忽略的垃圾檔一併清掉）。
+- **資料夾刪除**：資料夾在一邊被刪、另一邊仍有「要保留」的子孫（被修改、新增或要下載的項目）時，資料夾不刪，改為在刪除的那一邊重建；否則遠端只對最上層資料夾呼叫一次 `DeleteFile`（帶本輪拉取後的 `cursor`，子樹裡有客戶端沒看過的寫入時伺服器回 `CONFLICT`，見 §6.4；整批一起進回收站，見 §6.7），本地則由深到淺逐一刪除、只 `rmdir` 空資料夾（內建忽略的垃圾檔一併清掉）。
 - **移動目標被佔用**：
   - 本地改名的目標在遠端已有其他項目 → 本地那份改名為衝突副本（下一輪以本地改名上傳）。
   - 跟隨遠端改名時，本地目標上的項目：要被刪除 → 同輪先刪；本身也要移走（連鎖或互換名稱）→ 這次移動先停在暫時的兄弟名稱 `名稱 (移動中).副檔名`，下一輪再移到目標（可打破循環）；是「遠端已刪、本地修改」要重建的項目 → 它改名為衝突副本讓出路徑。
   - 資料夾被刪時，正要移出該資料夾的子項不算「要保留」，不會因此重建資料夾。
 - **Synced tree 每個路徑最多一筆**：記錄某路徑的新狀態時，同路徑上其他（已過時的）項目一併移除；最壞情況是該檔案被當成新檔案再傳一次，不會被刪除。
-- **衝突副本**：`名稱 (裝置名 的衝突副本 YYYY-MM-DD).副檔名`，名稱已存在時再加 ` 2`、` 3`…；副本是本地新檔案，下一輪上傳。M2 已實作上表的衝突行為，§6.4 全部情境的 e2e 覆蓋留給 M3。
+- **衝突副本**：`名稱 (裝置名 的衝突副本 YYYY-MM-DD).副檔名`，名稱已存在時再加 ` 2`、` 3`…；副本是本地新檔案，下一輪上傳。§6.4 的每個情境（加上改名 / 刪除 / 資料夾 / 大小寫 / 類型交錯的組合）由 `test/e2e/conflict_test.go` 逐一驗證：兩台裝置離線各自操作後收斂、內容零遺失（M3）。
 - **下載**：寫入 `.sync-tmp/`，rename 前確認目標仍是計畫時看到的狀態（不存在，或 stat 與 Synced 相同），否則放棄、下一輪重新判斷（§6.3）。
 - **上傳**：分塊時記下 stat；上傳 block 時重讀並驗 hash，不符即放棄本輪。commit 成功後 Synced 記錄的是**分塊時的 stat**，所以上傳期間又被修改的檔案下一輪會再上傳。
 
@@ -676,16 +751,17 @@ daemon（`client sync LOCAL_DIR`）以「同步輪次」為單位運作，每輪
 
 | 表 | 內容 |
 |----|------|
-| `meta` | `ns_id`、`cursor`、`sync_root`、根目錄身分、`approved_deletes` |
+| `meta` | `ns_id`、`cursor`、`sync_root`、根目錄身分、大量刪除的 `pending_deletes` / `pending_delete_paths` / `approved_deletes` / `rejected_deletes`、`control_seq` |
 | `remote` | Remote tree：file_id → path、is_dir、rev、size、content_hash、blocks、mtime |
 | `synced` | Synced tree：file_id → path（`path_lower` 唯一）、is_dir、rev、content_hash，以及同步時本地的 inode / size / mtime |
 | `local_index` | 雜湊快取：path_lower → size、mtime、inode、content_hash |
+| `excluded` | 選擇性同步排除的資料夾：file_id → 設定時的路徑（M3，§7.7） |
 
 一個 config 目錄只對應一個同步根目錄；以不同的根目錄啟動會被拒絕。
 
 **觸發輪次**：fsnotify 事件（debounce 500 ms）、通知 `latest_seq > cursor`、WebSocket 斷線時每 60 秒、每 10 分鐘兜底、上一輪有 busy 檔案或失敗（退避 1s → 5 分鐘）。
 
-M2 尚未實作：`.syncignore` 與選擇性同步（M3）、多 namespace（M4）、傳輸佇列持久化與限速（M5）。
+M3 加入：`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除確認流程（上方步驟 5）、版本歷史與回收站（§6.7）。尚未實作：多 namespace（M4）、傳輸佇列持久化與限速（M5）。
 
 ## 8. 分享與權限
 
@@ -1072,7 +1148,7 @@ dropboxlike/
 | **M0：開發環境** | `compose.yaml`、`Dockerfile`、Makefile、`.env.example`、`BlobStore` 介面（s3 實作）、migration 框架、CI 跑測試 | `make up` 一個指令起整套環境；`/readyz` 回 200 |
 | **M1：單裝置上傳下載** | chunker、Block Service、Metadata 基本 CRUD（CommitFile / CreateFolder / ListFolder / MoveFile / DeleteFile）、AuthService（帳密 + JWT / refresh）、客戶端 CLI（`register` / `login` / `upload` / `ls` / `download`，單向推送與下載，尚無 daemon 與本地 SQLite） | 在 compose 環境上傳 10 GB 資料夾後，在另一個客戶端 `ListFolder` + 下載，內容 hash 完全一致 |
 | **M2：多裝置同步** | Journal、ListChanges、Notification、Watcher、三棵樹 Planner、daemon（§7.8）；因為 daemon 會傳播刪除，基本的衝突副本與大量刪除保護一併在 M2 實作 | 兩台裝置互相新增 / 修改 / 刪除 / 改名，P95 < 2 秒收斂 |
-| **M3：衝突與版本** | 衝突情境完整覆蓋、版本歷史、回收站、大量刪除的 UI 確認流程；`.syncignore` 與選擇性同步（§7） | e2e 測試覆蓋 §6.4 所有衝突情境，零資料遺失；被忽略或未選取的檔案不上傳、不被刪除 |
+| **M3：衝突與版本** | 衝突情境完整覆蓋、版本歷史、回收站（§6.7）、大量刪除的確認流程（§7.8）；`.syncignore` 與選擇性同步（§7.5、§7.7） | e2e 測試覆蓋 §6.4 所有衝突情境，零資料遺失；被忽略或未選取的檔案不上傳、不被刪除 |
 | **M4：分享資料夾** | shared namespace、掛載、權限、多 namespace 訂閱 | 3 個用戶在共享資料夾協作，權限正確 |
 | **M5：Web 與營運** | Web 介面、裝置管理、GC worker、監控告警、admin CLI；客戶端頻寬限速、傳輸佇列持久化（§7） | 可上線的 beta 版 |
 | **M6：上 GCP** | `gcs` BlobStore 實作、Terraform、Kustomize overlays、CI/CD、Cloud SQL / Memorystore 接線 | staging 環境在 GKE 上通過同一套 e2e 測試 |

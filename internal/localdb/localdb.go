@@ -27,6 +27,15 @@ const (
 	KeyRootID          = "root_id"
 	KeyPendingDeletes  = "pending_deletes"
 	KeyApprovedDeletes = "approved_deletes"
+	// KeyPendingDeletePaths holds up to a few paths of the paused deletes,
+	// one per line, for `client status` (design.md §7.8).
+	KeyPendingDeletePaths = "pending_delete_paths"
+	// KeyRejectedDeletes: the user chose to keep this many paused deletes
+	// on the server and fetch the entries back instead.
+	KeyRejectedDeletes = "rejected_deletes"
+	// KeyControlSeq changes whenever a command changes a setting the
+	// running daemon must act on; it polls it (design.md §7.7).
+	KeyControlSeq = "control_seq"
 )
 
 // Block is one entry of a blocklist.
@@ -97,6 +106,11 @@ CREATE TABLE local_index (
 	mtime_ns INTEGER NOT NULL, content_hash BLOB NOT NULL);
 `
 
+// schemaV2 adds selective sync (design.md §7.7).
+const schemaV2 = `
+CREATE TABLE excluded (file_id TEXT PRIMARY KEY, path TEXT NOT NULL);
+`
+
 // Open opens (creating if needed) the database at path.
 func Open(path string) (*DB, error) {
 	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)"
@@ -118,20 +132,23 @@ func (d *DB) migrate() error {
 	if err := d.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
 		return err
 	}
-	switch v {
-	case 0:
-		return d.tx(func(tx *sql.Tx) error {
-			if _, err := tx.Exec(schema); err != nil {
-				return err
-			}
-			_, err := tx.Exec(`PRAGMA user_version = 1`)
-			return err
-		})
-	case 1:
-		return nil
-	default:
+	steps := []string{schema, schemaV2}
+	if v > len(steps) {
 		return fmt.Errorf("state database version %d is newer than this client", v)
 	}
+	for ; v < len(steps); v++ {
+		err := d.tx(func(tx *sql.Tx) error {
+			if _, err := tx.Exec(steps[v]); err != nil {
+				return err
+			}
+			_, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, v+1))
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close closes the database.
@@ -539,4 +556,60 @@ func (d *DB) MoveIndexTree(from, to string) error {
 		}
 		return nil
 	})
+}
+
+// --------------------------------------------------------------- excluded
+
+// Excluded returns the folders left out by selective sync: file_id → the
+// path when it was excluded (design.md §7.7).
+func (d *DB) Excluded() (map[string]string, error) {
+	rows, err := d.db.Query(`SELECT file_id, path FROM excluded`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var id, p string
+		if err := rows.Scan(&id, &p); err != nil {
+			return nil, err
+		}
+		out[id] = p
+	}
+	return out, rows.Err()
+}
+
+// SetExcluded adds (exclude) or removes (!exclude) a folder from the
+// selective sync list and tells the daemon.
+func (d *DB) SetExcluded(fileID, path string, exclude bool) error {
+	return d.tx(func(tx *sql.Tx) error {
+		var err error
+		if exclude {
+			_, err = tx.Exec(`INSERT INTO excluded (file_id, path) VALUES (?, ?)
+				ON CONFLICT (file_id) DO UPDATE SET path = excluded.path`, fileID, path)
+		} else {
+			_, err = tx.Exec(`DELETE FROM excluded WHERE file_id = ?`, fileID)
+		}
+		if err != nil {
+			return err
+		}
+		return bumpControl(tx)
+	})
+}
+
+// SetControl stores a setting the running daemon must act on and bumps
+// KeyControlSeq so it notices within seconds.
+func (d *DB) SetControl(key, value string) error {
+	return d.tx(func(tx *sql.Tx) error {
+		if err := setMeta(tx, key, value); err != nil {
+			return err
+		}
+		return bumpControl(tx)
+	})
+}
+
+func bumpControl(tx *sql.Tx) error {
+	_, err := tx.Exec(`INSERT INTO meta (key, value) VALUES (?, '1')
+		ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`, KeyControlSeq)
+	return err
 }

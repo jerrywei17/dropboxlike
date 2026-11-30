@@ -116,3 +116,26 @@ func FollowNotifications(ctx context.Context, sess *clientapi.Session, db *local
 		}
 	}
 }
+
+// ControlPoll is how often the daemon looks for setting changes made by
+// other commands (exclude, approve-deletes…) in the state database.
+const ControlPoll = 2 * time.Second
+
+// WatchControl wakes the engine whenever another command changes a
+// setting it must act on (design.md §7.7). It returns when ctx is done.
+func WatchControl(ctx context.Context, db *localdb.DB, wake Waker) {
+	last, _ := db.Get(localdb.KeyControlSeq)
+	t := time.NewTicker(ControlPoll)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if v, err := db.Get(localdb.KeyControlSeq); err == nil && v != last {
+				last = v
+				wake.Wake()
+			}
+		}
+	}
+}

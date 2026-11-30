@@ -76,6 +76,7 @@ type Result struct {
 	MovesOnly     bool // only moves ran; plan again right away
 	DeletesPaused int  // deletes held back by mass-delete protection
 	Skipped       int  // local entries that cannot be synced
+	Ignored       int  // local entries left out by .syncignore
 }
 
 // Settled reports whether the cycle found nothing left to do.
@@ -152,18 +153,14 @@ func (e *Engine) Cycle(ctx context.Context) (Result, error) {
 		}
 		return res, fmt.Errorf("scan: %w", err)
 	}
-	res.Busy, res.Skipped = sc.busy, sc.skipped
-	remote, err := e.DB.Remote()
+	res.Busy, res.Skipped, res.Ignored = sc.busy, sc.skipped, len(sc.ignored)
+	in, err := e.planInput(sc)
 	if err != nil {
 		return res, err
 	}
-	synced, err := e.DB.Synced()
-	if err != nil {
-		return res, err
-	}
-	ops := Plan(PlanInput{Local: sc.local, Remote: remote, Synced: synced, Device: e.Device, Now: e.now()})
+	ops := Plan(in)
 	res.Planned = len(ops)
-	if ops, res.DeletesPaused, err = e.guardDeletes(ops, len(synced), len(sc.local)); err != nil {
+	if ops, res.DeletesPaused, err = e.guardDeletes(ops, len(in.Synced), len(sc.local)); err != nil {
 		return res, err
 	}
 	run, movesOnly := Schedule(ops)
@@ -239,6 +236,35 @@ func (e *Engine) record(ctx context.Context, res *Result, op Op, err error) {
 	}
 }
 
+// planInput loads the Remote and Synced trees and the selective sync
+// list for a scan. Exclusions whose folder is gone from both trees (it
+// was deleted on the server and taken off this device) are dropped.
+func (e *Engine) planInput(sc scanResult) (PlanInput, error) {
+	in := PlanInput{Local: sc.local, Device: e.Device, Now: e.now(), Ignore: sc.ignore.Ignored, IgnoredLocal: sc.ignored}
+	var err error
+	if in.Remote, err = e.DB.Remote(); err != nil {
+		return in, err
+	}
+	if in.Synced, err = e.DB.Synced(); err != nil {
+		return in, err
+	}
+	if in.Excluded, err = e.DB.Excluded(); err != nil {
+		return in, err
+	}
+	for id := range in.Excluded {
+		_, inR := in.Remote[id]
+		_, inS := in.Synced[id]
+		if !inR && !inS {
+			e.Log.Info("excluded folder was deleted on the server; exclusion removed", "file_id", id)
+			if err := e.DB.SetExcluded(id, "", false); err != nil {
+				return in, err
+			}
+			delete(in.Excluded, id)
+		}
+	}
+	return in, nil
+}
+
 // Preview scans and plans without pulling or executing anything, for
 // diagnostics. It returns the plan in execution order.
 func (e *Engine) Preview() ([]Op, error) {
@@ -246,15 +272,11 @@ func (e *Engine) Preview() ([]Op, error) {
 	if err != nil {
 		return nil, err
 	}
-	remote, err := e.DB.Remote()
+	in, err := e.planInput(sc)
 	if err != nil {
 		return nil, err
 	}
-	synced, err := e.DB.Synced()
-	if err != nil {
-		return nil, err
-	}
-	ops, _ := Schedule(Plan(PlanInput{Local: sc.local, Remote: remote, Synced: synced, Device: e.Device, Now: e.now()}))
+	ops, _ := Schedule(Plan(in))
 	return ops, nil
 }
 
@@ -273,42 +295,78 @@ func errText(err error) string {
 }
 
 // guardDeletes holds back the server deletes of a plan that deletes too
-// much, until the user approves that many (client approve-deletes). Only
-// deletes sent to the server count: that is where a mistaken local state
-// (an unmounted drive, a script gone wrong) does harm; deletes arriving
-// from the server leave revisions behind. An empty local tree with a
-// non-empty Synced tree always needs approval: a root deleted and
-// re-created can keep its inode (design.md §7.8).
+// much, until the user approves or rejects that many (client
+// approve-deletes / reject-deletes). Only deletes sent to the server
+// count: that is where a mistaken local state (an unmounted drive, a
+// script gone wrong) does harm; deletes arriving from the server leave
+// revisions behind. An empty local tree with a non-empty Synced tree
+// always needs approval: a root deleted and re-created can keep its
+// inode (design.md §7.8).
 func (e *Engine) guardDeletes(ops []Op, syncedCount, localCount int) ([]Op, int, error) {
-	n := 0
+	var deletes []Op
 	for _, o := range ops {
 		if o.Kind == OpDeleteRemote {
-			n++
+			deletes = append(deletes, o)
 		}
 	}
+	n := len(deletes)
 	emptied := localCount == 0 && syncedCount > 0 && n > 0
 	if !emptied && n <= massDeleteAbsolute && (n < massDeleteMin || n*4 <= syncedCount) {
-		return ops, 0, e.DB.Set(localdb.KeyPendingDeletes, "")
+		// Nothing paused: unused approvals and rejections expire, so an
+		// old one never lets a later mass delete through.
+		return ops, 0, e.clearDeleteDecision()
 	}
 	approved, _, err := e.DB.GetInt(localdb.KeyApprovedDeletes)
 	if err != nil {
 		return nil, 0, err
 	}
-	if approved >= int64(n) {
-		e.Log.Warn("running approved mass delete", "deletes", n)
-		if err := e.DB.Set(localdb.KeyApprovedDeletes, ""); err != nil {
-			return nil, 0, err
-		}
-		return ops, 0, e.DB.Set(localdb.KeyPendingDeletes, "")
+	rejected, _, err := e.DB.GetInt(localdb.KeyRejectedDeletes)
+	if err != nil {
+		return nil, 0, err
 	}
-	e.Log.Warn("mass delete paused; run `client approve-deletes` to allow it", "deletes", n, "synced", syncedCount)
 	kept := ops[:0:0]
 	for _, o := range ops {
 		if o.Kind != OpDeleteRemote {
 			kept = append(kept, o)
 		}
 	}
+	switch {
+	case approved >= int64(n):
+		e.Log.Warn("running approved mass delete", "deletes", n)
+		return ops, 0, e.clearDeleteDecision()
+	case rejected >= int64(n):
+		// Keep everything on the server: forget the entries, so the next
+		// round sees them as remote adds and downloads them again.
+		e.Log.Warn("mass delete rejected; fetching the entries back", "deletes", n)
+		for _, o := range deletes {
+			if err := e.DB.DeleteSynced(o.FileID); err != nil {
+				return nil, 0, err
+			}
+		}
+		return kept, 0, e.clearDeleteDecision()
+	}
+	e.Log.Warn("mass delete paused; run `client approve-deletes` or `client reject-deletes`", "deletes", n, "synced", syncedCount)
+	const sample = 20
+	var paths []string
+	for _, o := range deletes {
+		if len(paths) == sample {
+			break
+		}
+		paths = append(paths, o.Remote.Path)
+	}
+	if err := e.DB.Set(localdb.KeyPendingDeletePaths, strings.Join(paths, "\n")); err != nil {
+		return nil, 0, err
+	}
 	return kept, n, e.DB.SetInt(localdb.KeyPendingDeletes, int64(n))
+}
+
+func (e *Engine) clearDeleteDecision() error {
+	for _, k := range []string{localdb.KeyPendingDeletes, localdb.KeyPendingDeletePaths, localdb.KeyApprovedDeletes, localdb.KeyRejectedDeletes} {
+		if err := e.DB.Set(k, ""); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ------------------------------------------------------------------ pull
@@ -531,7 +589,17 @@ func (e *Engine) moveLocal(op Op) error {
 }
 
 func (e *Engine) deleteRemote(ctx context.Context, op Op) error {
-	resp, err := e.Meta.DeleteFile(ctx, &dbxv1.DeleteFileRequest{NsId: e.NS, FileId: op.FileID, ParentRev: op.Remote.Rev})
+	req := &dbxv1.DeleteFileRequest{NsId: e.NS, FileId: op.FileID, ParentRev: op.Remote.Rev}
+	if op.Remote.IsDir {
+		// The plan saw the subtree as of the cursor pulled this round;
+		// anything newer inside makes the server refuse (design.md §6.4).
+		c, _, err := e.DB.GetInt(localdb.KeyCursor)
+		if err != nil {
+			return err
+		}
+		req.Cursor = c
+	}
+	resp, err := e.Meta.DeleteFile(ctx, req)
 	if err != nil {
 		return remoteErr(err)
 	}
@@ -774,7 +842,8 @@ func (e *Engine) conflict(ctx context.Context, op Op) error {
 // Status is a snapshot for `client status`.
 func Status(db *localdb.DB) (map[string]string, error) {
 	out := map[string]string{}
-	for _, k := range []string{localdb.KeySyncRoot, localdb.KeyNS, localdb.KeyCursor, localdb.KeyPendingDeletes, localdb.KeyApprovedDeletes} {
+	for _, k := range []string{localdb.KeySyncRoot, localdb.KeyNS, localdb.KeyCursor, localdb.KeyPendingDeletes,
+		localdb.KeyPendingDeletePaths, localdb.KeyApprovedDeletes, localdb.KeyRejectedDeletes} {
 		v, err := db.Get(k)
 		if err != nil {
 			return nil, err
@@ -786,5 +855,10 @@ func Status(db *localdb.DB) (map[string]string, error) {
 		return nil, err
 	}
 	out["synced_entries"] = strconv.Itoa(len(s))
+	ex, err := db.Excluded()
+	if err != nil {
+		return nil, err
+	}
+	out["excluded"] = strconv.Itoa(len(ex))
 	return out, nil
 }

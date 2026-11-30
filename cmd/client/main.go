@@ -6,7 +6,10 @@
 //	client [--config-dir DIR] whoami
 //	client [--config-dir DIR] sync [--once] LOCAL_DIR
 //	client [--config-dir DIR] status
-//	client [--config-dir DIR] approve-deletes
+//	client [--config-dir DIR] approve-deletes | reject-deletes
+//	client [--config-dir DIR] exclude REMOTE_DIR | include REMOTE_DIR | excluded
+//	client [--config-dir DIR] history REMOTE_PATH | restore REMOTE_PATH REV
+//	client [--config-dir DIR] trash [REMOTE_DIR] | undelete [--to PATH] REMOTE_PATH
 //	client [--config-dir DIR] upload LOCAL_DIR [REMOTE_DIR]
 //	client [--config-dir DIR] download REMOTE_DIR LOCAL_DIR
 //	client [--config-dir DIR] ls [-r] [REMOTE_PATH]
@@ -55,6 +58,15 @@ commands:
                                       (--once: until settled, then exit)
   status                              sync state of this config directory
   approve-deletes                     allow a paused mass delete
+  reject-deletes                      keep a paused mass delete's entries on the
+                                      server and download them back instead
+  exclude REMOTE_DIR                  selective sync: keep a folder off this device
+  include REMOTE_DIR                  sync an excluded folder again
+  excluded                            list excluded folders
+  history REMOTE_PATH                 list a file's revisions
+  restore REMOTE_PATH REV             make an old revision current again
+  trash [REMOTE_DIR]                  list deleted files and folders (30 days)
+  undelete [--to PATH] REMOTE_PATH    bring a deleted file or folder back
   upload LOCAL_DIR [REMOTE_DIR]       push a folder (default REMOTE_DIR: /)
   download REMOTE_DIR LOCAL_DIR       fetch a folder
   ls [-r] [REMOTE_PATH]
@@ -113,7 +125,23 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	case "status":
 		return a.status(rest)
 	case "approve-deletes":
-		return a.approveDeletes(rest)
+		return a.decideDeletes(rest, true)
+	case "reject-deletes":
+		return a.decideDeletes(rest, false)
+	case "exclude":
+		return a.exclude(rest, true)
+	case "include":
+		return a.exclude(rest, false)
+	case "excluded":
+		return a.listExcluded(rest)
+	case "history":
+		return a.history(ctx, rest)
+	case "restore":
+		return a.restore(ctx, rest)
+	case "trash":
+		return a.trash(ctx, rest)
+	case "undelete":
+		return a.undelete(ctx, rest)
 	case "upload":
 		return a.upload(ctx, rest)
 	case "download":
@@ -504,6 +532,7 @@ func (a *app) sync(ctx context.Context, args []string) error {
 	defer cancel()
 	go func() { _ = w.Run(ctx, wake.Wake) }()
 	go syncengine.FollowNotifications(ctx, sess, db, cred.RootNSID, wake, log)
+	go syncengine.WatchControl(ctx, db, wake)
 
 	fmt.Fprintf(a.stdout, "syncing %s (Ctrl-C to stop)\n", root)
 	idle := false
@@ -521,7 +550,7 @@ func (a *app) sync(ctx context.Context, args []string) error {
 
 func (a *app) reportRound(res syncengine.Result) {
 	if res.DeletesPaused > 0 {
-		fmt.Fprintf(a.stderr, "  %d deletes paused (mass-delete protection); run `client approve-deletes` to allow them\n", res.DeletesPaused)
+		fmt.Fprintf(a.stderr, "  %d deletes paused (mass-delete protection); see `client status`, then run `client approve-deletes` or `client reject-deletes`\n", res.DeletesPaused)
 	}
 	if res.Skipped > 0 {
 		fmt.Fprintf(a.stderr, "  %d local entries cannot be synced (symlinks, special files, invalid or case-clashing names)\n", res.Skipped)
@@ -547,32 +576,22 @@ func (a *app) status(args []string) error {
 	}
 	fmt.Fprintf(a.stdout, "sync root:      %s\nnamespace:      %s\ncursor:         %s\nsynced entries: %s\n",
 		st[localdb.KeySyncRoot], st[localdb.KeyNS], st[localdb.KeyCursor], st["synced_entries"])
+	if n := st["excluded"]; n != "0" {
+		fmt.Fprintf(a.stdout, "excluded:       %s folders (see `client excluded`)\n", n)
+	}
 	if p := st[localdb.KeyPendingDeletes]; p != "" {
-		fmt.Fprintf(a.stdout, "paused deletes: %s (run `client approve-deletes`)\n", p)
+		fmt.Fprintf(a.stdout, "\npaused deletes: %s entries would be deleted on the server, for example:\n", p)
+		for _, path := range pendingPaths(st[localdb.KeyPendingDeletePaths]) {
+			fmt.Fprintf(a.stdout, "  %s\n", path)
+		}
+		switch {
+		case st[localdb.KeyApprovedDeletes] != "":
+			fmt.Fprintln(a.stdout, "approved; applied on the next round")
+		case st[localdb.KeyRejectedDeletes] != "":
+			fmt.Fprintln(a.stdout, "rejected; the entries are downloaded back on the next round")
+		default:
+			fmt.Fprintln(a.stdout, "run `client approve-deletes` to delete them, or `client reject-deletes` to keep them")
+		}
 	}
-	return nil
-}
-
-func (a *app) approveDeletes(args []string) error {
-	if len(args) != 0 {
-		return usageError("approve-deletes takes no arguments")
-	}
-	db, err := a.stateDB()
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	n, ok, err := db.GetInt(localdb.KeyPendingDeletes)
-	if err != nil {
-		return err
-	}
-	if !ok || n == 0 {
-		fmt.Fprintln(a.stdout, "no paused deletes")
-		return nil
-	}
-	if err := db.SetInt(localdb.KeyApprovedDeletes, n); err != nil {
-		return err
-	}
-	fmt.Fprintf(a.stdout, "approved %d deletes; the running sync applies them on its next round\n", n)
 	return nil
 }

@@ -646,12 +646,13 @@ func (s *Service) DeleteFile(ctx context.Context, req *dbxv1.DeleteFileRequest) 
 			id   uuid.UUID
 			path string
 			size int64
+			rev  int64
 		}
-		victims := []victim{{f.FileID, f.Path, f.Size}}
+		victims := []victim{{f.FileID, f.Path, f.Size, f.LatestRev}}
 		if f.IsDir {
 			lo, hi := dbxpath.SubtreeRange(f.PathLower)
 			rows, err := tx.Query(ctx, `
-				SELECT f.file_id, f.path, coalesce(r.size, 0)
+				SELECT f.file_id, f.path, coalesce(r.size, 0), coalesce(f.latest_rev, 0)
 				FROM files f
 				LEFT JOIN file_revisions r ON r.ns_id = f.ns_id AND r.file_id = f.file_id AND r.rev = f.latest_rev
 				WHERE f.ns_id = $1 AND NOT f.is_deleted
@@ -662,29 +663,42 @@ func (s *Service) DeleteFile(ctx context.Context, req *dbxv1.DeleteFileRequest) 
 			}
 			children, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (victim, error) {
 				var v victim
-				return v, r.Scan(&v.id, &v.path, &v.size)
+				return v, r.Scan(&v.id, &v.path, &v.size, &v.rev)
 			})
 			if err != nil {
 				return err
+			}
+			if c := req.GetCursor(); c > 0 {
+				for _, v := range children {
+					if v.rev > c {
+						// Written after the caller looked: not theirs to delete.
+						resp = &dbxv1.DeleteFileResponse{Status: dbxv1.DeleteFileResponse_CONFLICT, LatestRev: f.LatestRev}
+						return nil
+					}
+				}
 			}
 			// Children first, deepest first (design.md §7.2).
 			victims = append(children, victims...)
 		}
 
 		var freed, seq int64
-		for _, v := range victims {
+		ids := make([]uuid.UUID, len(victims))
+		for i, v := range victims {
 			if seq, err = nextSeq(ctx, tx, nsID); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `
-				UPDATE files SET is_deleted = true, deleted_at = now()
-				WHERE ns_id = $1 AND file_id = $2`, nsID, v.id); err != nil {
 				return err
 			}
 			if err := appendJournal(ctx, tx, nsID, seq, journalEntry{FileID: v.id, Op: "delete", Path: v.path}); err != nil {
 				return err
 			}
+			ids[i] = v.id
 			freed += v.size
+		}
+		// The top entry comes last, so seq is its journal seq: the batch
+		// id that restores the folder with its contents (design.md §6.7).
+		if _, err := tx.Exec(ctx, `
+			UPDATE files SET is_deleted = true, deleted_at = now(), deleted_seq = $3
+			WHERE ns_id = $1 AND file_id = ANY($2)`, nsID, ids, seq); err != nil {
+			return err
 		}
 		if _, err := chargeQuota(ctx, tx, owner, -freed); err != nil {
 			return err
