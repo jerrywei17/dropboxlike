@@ -46,7 +46,9 @@ func statOf(abs string, info fs.FileInfo) localdb.Stat {
 // scan builds the Local tree: every folder and regular file under the
 // root except ignored names and symlinks (design.md §7.4, §7.5). Content
 // hashes come from the cache when size, mtime and inode are unchanged.
-func (e *Engine) scan() (scanResult, error) {
+// Folders at the path_lower in opaque (mount points) are listed but not
+// entered: another engine syncs their contents (§8.4).
+func (e *Engine) scan(opaque map[string]bool) (scanResult, error) {
 	idx, err := e.DB.Index()
 	if err != nil {
 		return scanResult{}, err
@@ -119,6 +121,9 @@ func (e *Engine) scan() (scanResult, error) {
 		n := &LocalNode{Path: p, IsDir: d.IsDir(), Stat: statOf(abs, info)}
 		res.local[k] = n
 		if n.IsDir {
+			if opaque[k] {
+				return filepath.SkipDir
+			}
 			loadIgnore(res.ignore, p, abs)
 			return nil
 		}

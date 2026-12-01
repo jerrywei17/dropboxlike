@@ -44,7 +44,9 @@ var (
 	errNotEmpty = errors.New("folder is not empty")
 )
 
-// Engine syncs one local folder with the root of one namespace.
+// Engine syncs one local folder with the root of one namespace. Mount
+// points inside it (folders where the server mounts another namespace)
+// are opaque: their contents belong to another Engine (design.md §8.4).
 type Engine struct {
 	Root   string // absolute path of the sync root
 	DB     *localdb.DB
@@ -55,6 +57,17 @@ type Engine struct {
 	Device string // device name, used in conflict copy names
 	Log    *slog.Logger
 	Now    func() time.Time // default time.Now
+
+	// Mount marks the engine of a mounted namespace: Root is the mount
+	// folder, which may move between rounds, and a mount folder that was
+	// replaced starts over instead of stopping (design.md §8.4).
+	Mount bool
+	// ReadOnly plans for a viewer: nothing is sent to the server; local
+	// changes move to EvictDir and the server's state is restored.
+	ReadOnly bool
+	// EvictDir is where ReadOnly moves local changes (an absolute path
+	// outside Root, inside the root namespace's sync root).
+	EvictDir string
 }
 
 func (e *Engine) now() time.Time {
@@ -87,7 +100,7 @@ func (r Result) Settled() bool { return r.Planned == 0 && !r.Busy }
 func (e *Engine) Prepare() error {
 	if v, err := e.DB.Get(localdb.KeySyncRoot); err != nil {
 		return err
-	} else if v == "" {
+	} else if v == "" || e.Mount && v != e.Root {
 		if err := e.DB.Set(localdb.KeySyncRoot, e.Root); err != nil {
 			return err
 		}
@@ -131,7 +144,16 @@ func (e *Engine) checkRoot() error {
 		return e.DB.Set(localdb.KeyRootID, id)
 	}
 	if stored != id {
-		return ErrRootGone
+		if !e.Mount {
+			return ErrRootGone
+		}
+		// A mount folder deleted and created again: compare both sides
+		// afresh, which can only add or keep, never delete.
+		e.Log.Warn("mount folder was replaced; comparing it with the server afresh", "ns_id", e.NS)
+		if err := e.DB.ResetLocal(); err != nil {
+			return err
+		}
+		return e.DB.Set(localdb.KeyRootID, id)
 	}
 	return nil
 }
@@ -146,7 +168,11 @@ func (e *Engine) Cycle(ctx context.Context) (Result, error) {
 	if err := e.Pull(ctx); err != nil {
 		return res, fmt.Errorf("pull changes: %w", err)
 	}
-	sc, err := e.scan()
+	in, err := e.planInput()
+	if err != nil {
+		return res, err
+	}
+	sc, err := e.scan(mountPaths(in))
 	if err != nil {
 		if e.checkRoot() != nil {
 			return res, ErrRootGone
@@ -154,10 +180,7 @@ func (e *Engine) Cycle(ctx context.Context) (Result, error) {
 		return res, fmt.Errorf("scan: %w", err)
 	}
 	res.Busy, res.Skipped, res.Ignored = sc.busy, sc.skipped, len(sc.ignored)
-	in, err := e.planInput(sc)
-	if err != nil {
-		return res, err
-	}
+	in.addScan(sc)
 	ops := Plan(in)
 	res.Planned = len(ops)
 	if ops, res.DeletesPaused, err = e.guardDeletes(ops, len(in.Synced), len(sc.local)); err != nil {
@@ -209,7 +232,7 @@ const transferParallel = 4
 
 func isTransfer(o Op) bool {
 	switch o.Kind {
-	case OpUpload, OpDownload, OpLink, OpConflict:
+	case OpUpload, OpDownload, OpLink, OpConflict, OpEvict:
 		return true
 	}
 	return false
@@ -236,11 +259,34 @@ func (e *Engine) record(ctx context.Context, res *Result, op Op, err error) {
 	}
 }
 
+// mountPaths returns the path_lower of every mount point of the Remote
+// and Synced trees: folders whose contents another engine syncs, which
+// the scan does not enter (design.md §8.4).
+func mountPaths(in PlanInput) map[string]bool {
+	out := map[string]bool{}
+	for id, r := range in.Remote {
+		if r.MountNS == 0 {
+			continue
+		}
+		out[dbxpath.Lower(r.Path)] = true
+		if s, ok := in.Synced[id]; ok {
+			out[dbxpath.Lower(s.Path)] = true
+		}
+	}
+	return out
+}
+
+// addScan fills in the Local tree and the .syncignore results.
+func (in *PlanInput) addScan(sc scanResult) {
+	in.Local, in.Ignore, in.IgnoredLocal = sc.local, sc.ignore.Ignored, sc.ignored
+}
+
 // planInput loads the Remote and Synced trees and the selective sync
-// list for a scan. Exclusions whose folder is gone from both trees (it
-// was deleted on the server and taken off this device) are dropped.
-func (e *Engine) planInput(sc scanResult) (PlanInput, error) {
-	in := PlanInput{Local: sc.local, Device: e.Device, Now: e.now(), Ignore: sc.ignore.Ignored, IgnoredLocal: sc.ignored}
+// list; addScan adds the Local tree. Exclusions whose folder is gone from
+// both trees (it was deleted on the server and taken off this device) are
+// dropped.
+func (e *Engine) planInput() (PlanInput, error) {
+	in := PlanInput{Device: e.Device, Now: e.now(), ReadOnly: e.ReadOnly}
 	var err error
 	if in.Remote, err = e.DB.Remote(); err != nil {
 		return in, err
@@ -268,14 +314,15 @@ func (e *Engine) planInput(sc scanResult) (PlanInput, error) {
 // Preview scans and plans without pulling or executing anything, for
 // diagnostics. It returns the plan in execution order.
 func (e *Engine) Preview() ([]Op, error) {
-	sc, err := e.scan()
+	in, err := e.planInput()
 	if err != nil {
 		return nil, err
 	}
-	in, err := e.planInput(sc)
+	sc, err := e.scan(mountPaths(in))
 	if err != nil {
 		return nil, err
 	}
+	in.addScan(sc)
 	ops, _ := Schedule(Plan(in))
 	return ops, nil
 }
@@ -403,7 +450,7 @@ func (e *Engine) Pull(ctx context.Context) error {
 				Entry: localdb.RemoteEntry{
 					FileID: c.GetFileId(), Path: c.GetPath(), IsDir: c.GetIsDir(), Rev: c.GetRev(),
 					Size: c.GetSize(), ContentHash: c.GetContentHash(), Blocks: blocksOf(c.GetBlocks()),
-					MtimeMs: c.GetClientMtimeUnixMs(),
+					MtimeMs: c.GetClientMtimeUnixMs(), MountNS: c.GetMountNsId(),
 				},
 			}
 		}
@@ -440,6 +487,7 @@ func (e *Engine) resync(ctx context.Context) (int64, error) {
 		entries = append(entries, localdb.RemoteEntry{
 			FileID: f.GetFileId(), Path: f.GetPath(), IsDir: f.GetIsDir(), Rev: f.GetRev(), Size: f.GetSize(),
 			ContentHash: f.GetContentHash(), Blocks: blocksOf(f.GetBlocks()), MtimeMs: f.GetClientMtimeUnixMs(),
+			MountNS: f.GetMountNsId(),
 		})
 	}
 	c := latest.GetCursor()
@@ -524,6 +572,8 @@ func (e *Engine) exec(ctx context.Context, op Op) error {
 		return e.link(op)
 	case OpConflict:
 		return e.conflict(ctx, op)
+	case OpEvict:
+		return e.evict(ctx, op)
 	}
 	return fmt.Errorf("unknown op %v", op.Kind)
 }
@@ -833,6 +883,74 @@ func (e *Engine) conflict(ctx context.Context, op Op) error {
 		}
 	}
 	e.Log.Info("conflict: kept local version as a conflict copy", "file_id", op.FileID)
+	if op.Remote.IsDir {
+		return e.mkdirLocal(op.Remote, "")
+	}
+	return e.download(ctx, op.Remote, nil)
+}
+
+// evict moves a local change a viewer cannot upload out of the sync
+// root's namespace, into EvictDir (keeping its path, with a free name),
+// and then fetches the server's version into the freed path if there is
+// one (design.md §8.4).
+func (e *Engine) evict(ctx context.Context, op Op) error {
+	if e.EvictDir == "" {
+		return errors.New("no folder for unsyncable changes")
+	}
+	from, err := e.abs(op.Local.Path)
+	if err != nil {
+		return err
+	}
+	rel := filepath.FromSlash(strings.TrimPrefix(op.Local.Path, "/"))
+	if !filepath.IsLocal(rel) {
+		return errors.New("unsafe path")
+	}
+	if err := verify(from, op.Local); err != nil {
+		return err
+	}
+	to := filepath.Join(e.EvictDir, rel)
+	ext := filepath.Ext(to)
+	if op.Local.IsDir {
+		ext = ""
+	}
+	stem := strings.TrimSuffix(to, ext)
+	for n := 2; ; n++ {
+		if _, err := os.Lstat(to); errors.Is(err, fs.ErrNotExist) {
+			break
+		} else if err != nil {
+			return err
+		}
+		to = fmt.Sprintf("%s %d%s", stem, n, ext)
+	}
+	if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+		return err
+	}
+	if err := os.Rename(from, to); err != nil {
+		return err
+	}
+	k := dbxpath.Lower(op.Local.Path)
+	idx, err := e.DB.Index()
+	if err != nil {
+		return err
+	}
+	var gone []string
+	for p := range idx {
+		if dbxpath.IsWithin(p, k) {
+			gone = append(gone, p)
+		}
+	}
+	if err := e.DB.UpdateIndex(nil, gone); err != nil {
+		return err
+	}
+	e.Log.Info("read-only: moved a local change to the unsyncable changes folder", "file_id", op.FileID)
+	if op.Synced != nil && op.Remote == nil {
+		if err := e.DB.DeleteSyncedTree(op.Synced.FileID); err != nil {
+			return err
+		}
+	}
+	if op.Remote == nil {
+		return nil
+	}
 	if op.Remote.IsDir {
 		return e.mkdirLocal(op.Remote, "")
 	}

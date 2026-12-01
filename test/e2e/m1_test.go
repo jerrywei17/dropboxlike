@@ -181,7 +181,9 @@ func refs(data []byte) ([]*dbxv1.BlockRef, int64) {
 func (c *client) commit(req *dbxv1.CommitFileRequest, data []byte) *dbxv1.CommitFileResponse {
 	c.t.Helper()
 	req.Blocks, req.Size = refs(data)
-	req.NsId = c.ns
+	if req.NsId == 0 {
+		req.NsId = c.ns
+	}
 	blocks, _ := chunker.Split(bytes.NewReader(data), chunker.Default)
 	for range 3 {
 		resp, err := c.meta.CommitFile(ctx(c.t), req)

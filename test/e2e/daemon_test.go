@@ -17,7 +17,7 @@ import (
 // stream and the sync loop.
 func (c *client) startDaemon(name string) *device {
 	c.t.Helper()
-	d := c.device(name)
+	d := c.syncDevice(name)
 	ctx, cancel := context.WithCancel(context.Background())
 	w, err := watcher.New(d.root, d.eng.Log)
 	if err != nil {
@@ -26,8 +26,8 @@ func (c *client) startDaemon(name string) *device {
 	wake := syncengine.NewWaker()
 	done := make(chan error, 1)
 	go func() { _ = w.Run(ctx, wake.Wake) }()
-	go syncengine.FollowNotifications(ctx, c.sess, d.db, c.ns, wake, d.eng.Log)
-	go func() { done <- d.eng.Run(ctx, wake, nil) }()
+	go syncengine.FollowNotifications(ctx, c.sess, d.syncer.Cursors, wake, d.eng.Log)
+	go func() { done <- d.syncer.Run(ctx, wake, nil) }()
 	c.t.Cleanup(func() {
 		cancel()
 		if err := <-done; err != nil {
@@ -98,4 +98,49 @@ func TestDaemonConvergence(t *testing.T) {
 		t.Errorf("P95 convergence %v exceeds 2s", p95)
 	}
 	assertSame(t, a, b)
+}
+
+// TestDaemonSharedFolder: running daemons subscribe to the shared
+// namespaces they mount (design.md §8.4), so changes in a shared folder
+// arrive by notification, not by the 60 s poll.
+func TestDaemonSharedFolder(t *testing.T) {
+	e := newEnvWithNotify(t)
+	e.register("alice@example.com")
+	e.register("bob@example.com")
+	ca := e.login("alice@example.com", "alice")
+	a := ca.startDaemon("alice")
+	b := e.login("bob@example.com", "bob").startDaemon("bob")
+
+	wait := func(what string, d *device, rel, content string, limit time.Duration) time.Duration {
+		t.Helper()
+		start := time.Now()
+		for {
+			if b, err := os.ReadFile(filepath.Join(d.root, filepath.FromSlash(rel))); err == nil && string(b) == content {
+				return time.Since(start)
+			}
+			if time.Since(start) > limit {
+				t.Fatalf("%s: %s has no %s=%q after %v", what, d.name, rel, content, limit)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	a.write("Shared/x.txt", "x")
+	for ca.list("/")["/Shared/x.txt"] == nil {
+		time.Sleep(20 * time.Millisecond)
+	}
+	ns := ca.share("/Shared").GetNsId()
+	ca.setMember(ns, "bob@example.com", "editor")
+	wait("mounted", b, "Shared/x.txt", "x", 10*time.Second)
+	// Both daemons now resubscribe with the shared namespace (checked
+	// every ControlPoll).
+	time.Sleep(syncengine.ControlPoll + time.Second)
+
+	for i, s := range []struct{ from, to *device }{{a, b}, {b, a}, {a, b}, {b, a}} {
+		content := fmt.Sprintf("change %d from %s", i, s.from.name)
+		s.from.write("Shared/x.txt", content)
+		d := wait("change", s.to, "Shared/x.txt", content, 5*time.Second)
+		t.Logf("%s → %s: %v", s.from.name, s.to.name, d.Round(time.Millisecond))
+		time.Sleep(300 * time.Millisecond)
+	}
 }

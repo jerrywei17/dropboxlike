@@ -59,10 +59,14 @@ const (
 	// OpConflict renames Local to To (a conflict copy), then fetches
 	// Remote into the freed path.
 	OpConflict
+	// OpEvict (read-only namespaces) moves Local out of the namespace, to
+	// the unsyncable changes folder, then fetches Remote into the freed
+	// path if set. Synced, if set without Remote, is forgotten.
+	OpEvict
 )
 
 var opNames = [...]string{"move-remote", "move-local", "delete-remote", "delete-local", "forget",
-	"mkdir-local", "create-folder", "download", "upload", "link", "conflict"}
+	"mkdir-local", "create-folder", "download", "upload", "link", "conflict", "evict"}
 
 func (k OpKind) String() string { return opNames[k] }
 
@@ -125,6 +129,10 @@ type PlanInput struct {
 	// Excluded lists the folders left out by selective sync: file_id →
 	// path when it was excluded (design.md §7.7).
 	Excluded map[string]string
+	// ReadOnly plans for a viewer of a shared namespace: nothing goes to
+	// the server; local changes are evicted and the server's state is
+	// restored (design.md §8.4).
+	ReadOnly bool
 }
 
 // Plan returns the operations that bring Local and Remote together,
@@ -142,7 +150,54 @@ func Plan(in PlanInput) []Op {
 	p.planLocalAdds()
 	p.planExcludedLeftovers()
 	p.resolveMoveTargets()
+	if in.ReadOnly {
+		p.readOnly()
+	}
 	return p.ops
+}
+
+// readOnly rewrites a plan so that nothing is sent to the server
+// (design.md §8.4): local edits and additions are evicted (an edited
+// synced file is fetched again in its place), local deletes are undone
+// by fetching the entries again, local renames are reverted.
+func (p *planner) readOnly() {
+	var evictedDirs []string
+	for _, o := range p.ops {
+		if o.Kind == OpCreateFolder {
+			evictedDirs = append(evictedDirs, dbxpath.Lower(o.Local.Path))
+		}
+	}
+	underEvicted := func(o Op) bool {
+		if o.Local == nil {
+			return false
+		}
+		k := dbxpath.Lower(o.Local.Path)
+		return slices.ContainsFunc(evictedDirs, func(d string) bool { return k != d && dbxpath.IsWithin(k, d) })
+	}
+	out := p.ops[:0:0]
+	for _, o := range p.ops {
+		if underEvicted(o) {
+			continue // goes with its folder
+		}
+		switch o.Kind {
+		case OpUpload, OpCreateFolder:
+			e := Op{Kind: OpEvict, FileID: o.FileID, Local: o.Local, Synced: o.Synced}
+			if o.FileID != "" {
+				e.Remote = o.Remote // an edit of a synced file: fetch it again
+			}
+			o = e
+		case OpDeleteRemote:
+			if o.Remote.IsDir {
+				o = Op{Kind: OpMkdirLocal, FileID: o.FileID, Remote: o.Remote, Synced: o.Synced}
+			} else {
+				o = Op{Kind: OpDownload, FileID: o.FileID, Remote: o.Remote, Synced: o.Synced}
+			}
+		case OpMoveRemote:
+			o = Op{Kind: OpMoveLocal, FileID: o.FileID, To: o.Remote.Path, Local: o.Local, Remote: o.Remote, Synced: o.Synced}
+		}
+		out = append(out, o)
+	}
+	p.ops = out
 }
 
 type planner struct {
@@ -603,12 +658,14 @@ func (p *planner) planRemoteAdds() {
 		case claimed && !p.recreated[k]:
 			// Another identity is there locally; it is moving or will be
 			// sorted out first. Try again next round.
-		case !claimed && l.IsDir == r.IsDir && (l.IsDir || bytes.Equal(l.Hash, r.ContentHash)):
+		case !claimed && l.IsDir == r.IsDir && (l.IsDir && r.MountNS == 0 || !l.IsDir && bytes.Equal(l.Hash, r.ContentHash)):
 			p.consumed[k] = true
 			p.add(Op{Kind: OpLink, FileID: id, Local: l, Remote: r})
 		default:
-			// Different content, a different type, or a local entry being
-			// re-created on the server: keep both.
+			// Different content, a different type, a local entry being
+			// re-created on the server, or a local folder where a shared
+			// folder is mounted (never merged: its contents would be
+			// shared, design.md §8.4): keep both.
 			p.consumed[k] = true
 			p.dropRecreate(k, true)
 			p.add(Op{Kind: OpConflict, FileID: id, To: p.conflictName(l.Path), Local: l, Remote: r})

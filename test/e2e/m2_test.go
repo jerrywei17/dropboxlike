@@ -23,6 +23,9 @@ type device struct {
 	root string
 	db   *localdb.DB
 	eng  *syncengine.Engine
+	// syncer, when set, syncs the root namespace and every mounted shared
+	// namespace (design.md §8.4) instead of eng alone.
+	syncer *syncengine.Syncer
 }
 
 func (c *client) device(name string) *device {
@@ -52,7 +55,11 @@ func (c *client) device(name string) *device {
 
 func (d *device) cycle() syncengine.Result {
 	d.t.Helper()
-	res, err := d.eng.Cycle(ctx(d.t))
+	cycle := d.eng.Cycle
+	if d.syncer != nil {
+		cycle = d.syncer.Cycle
+	}
+	res, err := cycle(ctx(d.t))
 	if err != nil {
 		d.t.Fatalf("%s: cycle: %v", d.name, err)
 	}

@@ -2,7 +2,7 @@
 
 | 項目 | 內容 |
 |------|------|
-| 狀態 | 草稿 v0.2（M1 決定事項已併入） |
+| 狀態 | 草稿 v0.3（M1–M4 決定事項已併入） |
 | 日期 | 2026-12-01 |
 | 目標規模 | 中型多用戶（數千～數萬用戶，可水平擴展） |
 | 技術棧 | Go（伺服器與客戶端）、PostgreSQL、Redis、S3 相容物件儲存 |
@@ -262,16 +262,17 @@ CREATE TABLE namespaces (
     ns_id          BIGSERIAL PRIMARY KEY,
     kind           TEXT NOT NULL,          -- 'root' | 'shared'
     owner_id       BIGINT NOT NULL REFERENCES users,
-    next_seq       BIGINT NOT NULL DEFAULT 1   -- journal 序號產生器
+    next_seq       BIGINT NOT NULL DEFAULT 1,  -- journal 序號產生器
+    name           TEXT                        -- shared：分享時的資料夾名稱，新成員的預設掛載名稱（M4）
 );
 
 CREATE TABLE namespace_members (
     ns_id          BIGINT REFERENCES namespaces,
     user_id        BIGINT REFERENCES users,
     role           TEXT NOT NULL,          -- 'owner' | 'editor' | 'viewer'
-    mount_path     TEXT,                   -- 掛載在該成員 root 下的路徑
-    PRIMARY KEY (ns_id, user_id)
+    PRIMARY KEY (ns_id, user_id)           -- 掛載點是成員 root namespace 中的 files 列（§8.1）
 );
+CREATE INDEX namespace_members_user ON namespace_members (user_id);
 
 -- 以 ns_id 做 hash 分區（PostgreSQL declarative partitioning）
 CREATE TABLE files (
@@ -284,8 +285,13 @@ CREATE TABLE files (
     is_deleted     BOOLEAN NOT NULL DEFAULT false,
     deleted_at     TIMESTAMPTZ,
     deleted_seq    BIGINT,                 -- 刪除批次：該次 DeleteFile 最上層項目的 journal seq（M3，§6.7）
+    mount_ns_id    BIGINT,                 -- 掛載點：被掛載的 namespace（M4，§8.1）；is_dir = true
     PRIMARY KEY (ns_id, file_id)
 ) PARTITION BY HASH (ns_id);
+
+-- 每個用戶對同一個 namespace 最多一個掛載點
+CREATE UNIQUE INDEX files_mount
+    ON files (ns_id, mount_ns_id) WHERE mount_ns_id IS NOT NULL AND NOT is_deleted;
 
 CREATE UNIQUE INDEX files_live_path
     ON files (ns_id, path_lower) WHERE NOT is_deleted;
@@ -478,6 +484,31 @@ service MetadataService {   // 其餘服務都要 `authorization: Bearer <access
   rpc ListDeleted(ListDeletedRequest) returns (ListDeletedResponse);             // M3：回收站
 }
 
+service SharingService {   // M4，§8.1
+  rpc ShareFolder(ShareFolderRequest) returns (ShareFolderResponse);       // root 中的資料夾 → shared namespace + 掛載點
+  rpc ListNamespaces(ListNamespacesRequest) returns (ListNamespacesResponse); // 自己所屬的 namespace、角色、掛載點
+  rpc ListMembers(ListMembersRequest) returns (ListMembersResponse);
+  rpc SetMember(SetMemberRequest) returns (SetMemberResponse);             // owner：新增成員（自動掛載）或改角色
+  rpc RemoveMember(RemoveMemberRequest) returns (RemoveMemberResponse);    // owner 移除他人；email 空白 = 自己離開
+  rpc Mount(MountRequest) returns (MountResponse);                         // 重新掛載
+}
+message ShareFolderRequest  { string path = 1; }                           // 自己 root namespace 中的路徑
+message ShareFolderResponse { int64 ns_id = 1; string mount_file_id = 2; int32 moved = 3; }
+message NamespaceInfo {
+  int64 ns_id = 1; string kind = 2; string name = 3; string role = 4;
+  int64 owner_user_id = 5; string owner_email = 6;
+  string mount_path = 7; string mount_file_id = 8;   // 空 = 沒有掛載（root namespace 也是空）
+}
+message ListNamespacesResponse { repeated NamespaceInfo namespaces = 1; }
+message ListMembersRequest  { int64 ns_id = 1; }
+message ListMembersResponse { repeated Member members = 1; }
+message Member { int64 user_id = 1; string email = 2; string role = 3; }
+message SetMemberRequest  { int64 ns_id = 1; string email = 2; string role = 3; }  // role: editor | viewer
+message SetMemberResponse { int64 user_id = 1; bool added = 2; string mount_path = 3; }
+message RemoveMemberRequest  { int64 ns_id = 1; string email = 2; }
+message MountRequest  { int64 ns_id = 1; string path = 2; }               // path 空 = /<name>（自動避開已佔用的名稱）
+message MountResponse { string file_id = 1; string path = 2; }
+
 service BlockService {
   // 下載用 presigned URL。必須指定 (ns_id, file_id, rev)，伺服器確認呼叫者可讀該
   // namespace、且這些 hash 都在該 revision 的 blocklist 中，再以 block_owner_id 簽 URL。
@@ -491,6 +522,7 @@ message FileEntry {
   string file_id = 1; string path = 2; bool is_dir = 3; int64 rev = 4;
   int64  size = 5; repeated BlockRef blocks = 6; bytes content_hash = 7;
   int64  client_mtime_unix_ms = 8;
+  int64  mount_ns_id = 9;  // M4：掛載點（is_dir = true），被掛載的 namespace
 }
 
 message ListChangesRequest {
@@ -516,6 +548,7 @@ message Change {           // 該 seq 之後此 file_id 的完整狀態，客戶
   int64  seq      = 9;
   bytes  content_hash = 10;
   int64  client_mtime_unix_ms = 11;
+  int64  mount_ns_id = 12; // M4：掛載點
 }
 message GetLatestCursorRequest  { int64 ns_id = 1; }
 message GetLatestCursorResponse { int64 cursor = 1; }
@@ -752,16 +785,17 @@ daemon（`client sync LOCAL_DIR`）以「同步輪次」為單位運作，每輪
 | 表 | 內容 |
 |----|------|
 | `meta` | `ns_id`、`cursor`、`sync_root`、根目錄身分、大量刪除的 `pending_deletes` / `pending_delete_paths` / `approved_deletes` / `rejected_deletes`、`control_seq` |
-| `remote` | Remote tree：file_id → path、is_dir、rev、size、content_hash、blocks、mtime |
+| `remote` | Remote tree：file_id → path、is_dir、rev、size、content_hash、blocks、mtime、mount_ns（掛載點，M4） |
 | `synced` | Synced tree：file_id → path（`path_lower` 唯一）、is_dir、rev、content_hash，以及同步時本地的 inode / size / mtime |
 | `local_index` | 雜湊快取：path_lower → size、mtime、inode、content_hash |
 | `excluded` | 選擇性同步排除的資料夾：file_id → 設定時的路徑（M3，§7.7） |
+| `mounts` | 只在 root 的 `state.db`：已掛載的 namespace → 掛載點 file_id（M4，§8.4）。每個掛載的 namespace 另有 `<config-dir>/ns/<ns_id>.db`，表結構相同 |
 
 一個 config 目錄只對應一個同步根目錄；以不同的根目錄啟動會被拒絕。
 
 **觸發輪次**：fsnotify 事件（debounce 500 ms）、通知 `latest_seq > cursor`、WebSocket 斷線時每 60 秒、每 10 分鐘兜底、上一輪有 busy 檔案或失敗（退避 1s → 5 分鐘）。
 
-M3 加入：`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除確認流程（上方步驟 5）、版本歷史與回收站（§6.7）。尚未實作：多 namespace（M4）、傳輸佇列持久化與限速（M5）。
+M3 加入：`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除確認流程（上方步驟 5）、版本歷史與回收站（§6.7）。M4 加入：多 namespace（§8.4）——每個 namespace 一個引擎與一個狀態檔。尚未實作：傳輸佇列持久化與限速（M5）。
 
 ## 8. 分享與權限
 
@@ -779,26 +813,85 @@ M3 加入：`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除
 ```
 
 - 分享資料夾時，原資料夾的內容**遷移到新的 shared namespace**，原位置變成掛載點。
-- 每個成員在自己 root 下有一個掛載點（`namespace_members.mount_path`），可各自改名或移動掛載點而不影響他人。
+- 每個成員在自己 root 下有一個掛載點，可各自改名或移動掛載點而不影響他人。
 - 客戶端同步時訂閱多個 namespace（自己的 root + 所有掛載的 shared namespace），各自維護 cursor。
 - 這個模型讓權限檢查簡單（只看 namespace 層級）、journal 天然隔離。
+
+**掛載點是成員 root namespace 中的一筆 `files` 列（M4）**：`is_dir = true`、`mount_ns_id` = 被掛載的 namespace，沒有 revision，`latest_rev` 與資料夾相同是最後一次建立 / 移動它的 seq。這樣路徑唯一性沿用 `files_live_path`、改名 / 移動沿用 `MoveFile`，客戶端也從 root 的 journal 得知掛載點的出現、移動與消失（`Change.mount_ns_id`），不需要另外的通知類型。原規劃的 `namespace_members.mount_path` 因此移除。
+
+- 一個用戶對同一個 namespace 最多一個存在中的掛載點（唯一索引 `(ns_id, mount_ns_id)`）。
+- 掛載點**不進回收站**：刪除它（或刪除包含它的資料夾）時直接移除該列，journal 照常寫 `delete`。還原包含掛載點的資料夾時不會帶回掛載點，要重新掛載用 `Mount`。
+- 掛載點底下不能有任何東西：父路徑是掛載點的新增 / 移動 / 還原一律 `FailedPrecondition`；在掛載點路徑上 `CreateFolder` 回 `AlreadyExists`。
+- 不支援巢狀分享：只能分享自己 root namespace 中的資料夾，且該資料夾子樹裡不能有掛載點；shared namespace 裡的資料夾不能再分享。
+
+**分享（`ShareFolder`，單一 transaction）**：
+
+1. 鎖住呼叫者的 root namespace，確認路徑是存在中的一般資料夾、子樹沒有掛載點。
+2. 建立 shared namespace（`kind = shared`、`owner_id` = 呼叫者、`name` = 資料夾名稱），`next_seq` 從 root 目前的 `next_seq` 開始，讓搬過去的舊 revision 編號一定小於之後的新 seq（`DeleteFile` 的 cursor 檢查與 revision 主鍵都依賴這點）。呼叫者成為 owner。
+3. 子樹中存在的項目連同**所有 revision** 搬到新 namespace（`UPDATE ... SET ns_id`，跨分區搬移），`file_id` 不變、路徑去掉資料夾前綴；新 namespace 的 journal 依路徑由淺到深各寫一筆 `add`（rev 沿用原本的 `latest_rev`）。block 的 refcount 不變，配額也不變（owner 相同）。產生舊版本的 journal 留在 root namespace，所以分享前的版本在 `ListRevisions` 中 op 為空。
+4. root namespace 的 journal 為每個搬走的項目寫一筆 `delete`（深者先），資料夾本身那一列原地變成掛載點（設定 `mount_ns_id`，journal 寫 `modify`）。子樹中已在回收站的項目留在 root namespace 的回收站。
+
+因為 `files` 列已搬走，`ListChanges` 對 journal 改用 `LEFT JOIN files`（找不到時 `is_dir = false`）。
+
+**成員管理**（`SharingService`，§6.6）：
+
+| 操作 | 誰可以 | 效果 |
+|------|--------|------|
+| `SetMember(ns, email, role)` | owner | 新增成員（`editor` / `viewer`）或改角色。新成員立即在自己 root 的 `/<name>` 掛載（已被佔用時用 `<name> (2)`、`(3)`…），不需對方接受（邀請 / 接受流程延到 M5 與 Web 一起做） |
+| `RemoveMember(ns, email)` | owner 移除他人；任何成員移除自己（離開） | 刪除成員資格與其掛載點（被移除者 root 的 journal 寫 `delete`）。owner 不能離開 |
+| `Mount(ns, path)` | 沒有掛載點的成員 | 重新掛載（例如在本地刪掉掛載資料夾之後，見 §8.4） |
+| `ListNamespaces` | 任何用戶 | 自己所屬的 namespace：角色、名稱、owner、掛載點路徑 |
+| `ListMembers(ns)` | 成員 | 成員與角色 |
+
+lock 順序一律「shared namespace → 成員的 root namespace」，避免死結。
 
 ### 8.2 權限
 
 | 角色 | 讀 | 寫 | 邀請 / 移除成員 | 刪除 namespace |
 |------|----|----|------------------|----------------|
-| owner | ✓ | ✓ | ✓ | ✓ |
+| owner | ✓ | ✓ | ✓ | ✓（M5） |
 | editor | ✓ | ✓ | ✗ | ✗ |
 | viewer | ✓ | ✗ | ✗ | ✗ |
 
-- 每個 Metadata API 呼叫都檢查 `(user_id, ns_id)` 的角色，結果快取在 Redis（TTL 60 秒，成員變動時主動失效）。
-- viewer 客戶端在本地修改了檔案：上傳被拒，客戶端還原為遠端版本並把本地修改另存到 root 下的 `無法同步的變更/` 資料夾。
-- 配額：分享 namespace 的空間計入 owner 的配額。
-- 成員被移除：其客戶端收到 `ns_removed` 通知，刪除本地副本（同樣受大量刪除保護）。
+- 每個 Metadata / Block API 呼叫都檢查 `(user_id, ns_id)` 的角色（`namespace_members`）；被移除的成員立即失去存取權。角色快取（Redis，TTL 60 秒，成員變動時主動失效）延到 M5：目前每次查 PostgreSQL 的主鍵索引，中型規模下足夠。
+- 編輯者修改分享資料夾的檔案時沿用**自己**的 block（`block_owner_id` = 提交者，§4.2），缺的由自己上傳；其他成員依 `block_owner_id` 下載。
+- 配額：分享 namespace 的空間計入 owner 的配額（編輯者的寫入也算 owner 的）。
+- 刪除整個 shared namespace（owner）與 unshare 延到 M5；M4 中 owner 可以刪除裡面的內容。
+- 通知：被移除的成員在重新連線前仍可能收到該 namespace 的 `changed`（只有 seq，不含資料），`ListChanges` 會被拒絕。
 
 ### 8.3 公開連結（MVP 後期）
 
 產生帶隨機 token 的唯讀下載連結，可設定到期時間與密碼；透過 Web 服務以 presigned URL 下載。
+
+### 8.4 客戶端：多 namespace 同步（M4）
+
+本地仍只有一個同步根目錄，掛載點是其中的子資料夾。每個 namespace 由一個獨立的同步引擎（§7.8 的 `Engine`，三棵樹與 cursor 各自獨立）負責：root namespace 的引擎同步整個根目錄，**掛載點資料夾對它來說是不透明的**（掃描不進入、Planner 不碰裡面）；每個掛載點各有一個引擎，以掛載資料夾為根目錄。協調器（`Syncer`）每輪：
+
+1. root 引擎 `ListChanges`，再呼叫 `ListNamespaces` 取得角色。
+2. **卸載**：已掛載的 namespace 在 root 的 Remote tree 中已沒有對應的掛載點（被移除、離開、在別的裝置刪掉）→ 刪除本地內容與上次同步相同的檔案、清掉空資料夾，**改過或新增的檔案留下**（之後成為 root 的本地新增，上傳到自己的空間），再丟掉該 namespace 的本地狀態。這是伺服器端的事實，不經大量刪除保護（被移除者本來就無權保留 owner 的資料；內容仍在 shared namespace，重新加入即可取回）。
+3. **掛載**：root 的 Synced tree 中已有該掛載點（本地資料夾已存在）、但還沒有引擎的 namespace → 建立狀態檔（`<config-dir>/ns/<ns_id>.db`）、拉取一次，然後把 root Synced tree 與雜湊快取中位於掛載資料夾底下的項目**搬進**新 namespace 的狀態（路徑去掉前綴；Synced 只搬伺服器上確實在該 namespace 的 file_id）。分享資料夾時 file_id 不變，所以本地檔案不需重傳、重下載或重新計算雜湊。
+4. 依序跑每個掛載點的引擎（根目錄 = root Synced tree 中掛載點的路徑），最後跑 root 引擎。
+5. 掛載點資料夾消失時該引擎本輪跳過（`ErrRootGone` 只停該掛載點）；掛載資料夾被換掉（inode 不同）時不停止，而是清空該 namespace 的 Synced tree 與雜湊快取、重新比對：兩邊都變成「新增」，相同內容直接對應、不同就產生衝突副本，**不會因此刪除任何一邊的東西**。
+
+root 引擎對掛載點的規則（其餘照 §7.8）：
+
+| 情況 | 動作 |
+|------|------|
+| 伺服器新增掛載點、本地該路徑沒東西 | 建立資料夾，下一輪掛載 |
+| 伺服器新增掛載點、本地該路徑已有東西 | 本地的改名為衝突副本（不合併，避免私人檔案被放進分享資料夾） |
+| 本地改名 / 移動掛載資料夾 | `MoveFile` 掛載點（只影響自己） |
+| 本地刪除掛載資料夾 | 伺服器刪除掛載點 = 卸載（成員資格保留，內容不受影響；計入大量刪除保護但只算 1 個）。要再同步用 `client mount` |
+| 跨 namespace 移動（本地把檔案拖進 / 拖出掛載資料夾） | 目標 namespace 新增 + 來源 namespace 刪除（§6.5），兩個引擎各自看到「本地新增」與「本地刪除」；刪除的一方進回收站，所以任何順序都不會遺失 |
+
+**viewer**：掛載點的引擎以唯讀模式規劃，任何本地變更都不送伺服器：
+
+- 本地修改 / 新增的檔案與新資料夾 → 搬到根目錄下的 `無法同步的變更/<掛載點名稱>/`（保留相對路徑，名稱衝突時加 ` 2`…），已同步的檔案再從伺服器下載回原位。該資料夾由 root 引擎照常上傳到自己的空間。
+- 本地刪除 → 從伺服器下載回來；本地改名 → 改回伺服器上的名稱。
+- 角色每輪由 `ListNamespaces` 取得；從 editor 降為 viewer 的那一輪，伺服器以 `PermissionDenied` 拒絕寫入，下一輪改用唯讀規劃。
+
+**通知**：WebSocket 訂閱 root 與所有已掛載的 namespace；掛載集合改變時重新連線訂閱新的集合。任何 namespace 的 `latest_seq` 大於其 cursor 就排一輪。
+
+**CLI 路徑**：`history`、`restore`、`trash`、`undelete`、`exclude`、`include`、`ls` 的路徑一律是「同步根目錄下的路徑」，客戶端以 `ListNamespaces` 的掛載點路徑換算成 (ns, namespace 內路徑)。新增指令：`share DIR`、`shares`、`members DIR`、`invite DIR EMAIL [--role editor|viewer]`、`remove-member DIR EMAIL`、`leave DIR`、`mount NS_ID [PATH]`。
 
 ---
 
@@ -1149,7 +1242,7 @@ dropboxlike/
 | **M1：單裝置上傳下載** | chunker、Block Service、Metadata 基本 CRUD（CommitFile / CreateFolder / ListFolder / MoveFile / DeleteFile）、AuthService（帳密 + JWT / refresh）、客戶端 CLI（`register` / `login` / `upload` / `ls` / `download`，單向推送與下載，尚無 daemon 與本地 SQLite） | 在 compose 環境上傳 10 GB 資料夾後，在另一個客戶端 `ListFolder` + 下載，內容 hash 完全一致 |
 | **M2：多裝置同步** | Journal、ListChanges、Notification、Watcher、三棵樹 Planner、daemon（§7.8）；因為 daemon 會傳播刪除，基本的衝突副本與大量刪除保護一併在 M2 實作 | 兩台裝置互相新增 / 修改 / 刪除 / 改名，P95 < 2 秒收斂 |
 | **M3：衝突與版本** | 衝突情境完整覆蓋、版本歷史、回收站（§6.7）、大量刪除的確認流程（§7.8）；`.syncignore` 與選擇性同步（§7.5、§7.7） | e2e 測試覆蓋 §6.4 所有衝突情境，零資料遺失；被忽略或未選取的檔案不上傳、不被刪除 |
-| **M4：分享資料夾** | shared namespace、掛載、權限、多 namespace 訂閱 | 3 個用戶在共享資料夾協作，權限正確 |
+| **M4：分享資料夾** | shared namespace、掛載（§8.1）、權限、多 namespace 同步與訂閱（§8.4）、viewer 唯讀規劃 | 3 個用戶在共享資料夾協作，權限正確 |
 | **M5：Web 與營運** | Web 介面、裝置管理、GC worker、監控告警、admin CLI；客戶端頻寬限速、傳輸佇列持久化（§7） | 可上線的 beta 版 |
 | **M6：上 GCP** | `gcs` BlobStore 實作、Terraform、Kustomize overlays、CI/CD、Cloud SQL / Memorystore 接線 | staging 環境在 GKE 上通過同一套 e2e 測試 |
 

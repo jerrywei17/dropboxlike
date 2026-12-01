@@ -411,8 +411,11 @@ type FileEntry struct {
 	Blocks            []*BlockRef `protobuf:"bytes,6,rep,name=blocks,proto3" json:"blocks,omitempty"`
 	ContentHash       []byte      `protobuf:"bytes,7,opt,name=content_hash,json=contentHash,proto3" json:"content_hash,omitempty"`
 	ClientMtimeUnixMs int64       `protobuf:"varint,8,opt,name=client_mtime_unix_ms,json=clientMtimeUnixMs,proto3" json:"client_mtime_unix_ms,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Set on a mount point (a folder in a root namespace): the namespace
+	// mounted there (design.md §8.1).
+	MountNsId     int64 `protobuf:"varint,9,opt,name=mount_ns_id,json=mountNsId,proto3" json:"mount_ns_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *FileEntry) Reset() {
@@ -497,6 +500,13 @@ func (x *FileEntry) GetContentHash() []byte {
 func (x *FileEntry) GetClientMtimeUnixMs() int64 {
 	if x != nil {
 		return x.ClientMtimeUnixMs
+	}
+	return 0
+}
+
+func (x *FileEntry) GetMountNsId() int64 {
+	if x != nil {
+		return x.MountNsId
 	}
 	return 0
 }
@@ -1198,8 +1208,10 @@ type Change struct {
 	Seq               int64       `protobuf:"varint,9,opt,name=seq,proto3" json:"seq,omitempty"`
 	ContentHash       []byte      `protobuf:"bytes,10,opt,name=content_hash,json=contentHash,proto3" json:"content_hash,omitempty"`
 	ClientMtimeUnixMs int64       `protobuf:"varint,11,opt,name=client_mtime_unix_ms,json=clientMtimeUnixMs,proto3" json:"client_mtime_unix_ms,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Set on a mount point: the namespace mounted there (design.md §8.1).
+	MountNsId     int64 `protobuf:"varint,12,opt,name=mount_ns_id,json=mountNsId,proto3" json:"mount_ns_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Change) Reset() {
@@ -1305,6 +1317,13 @@ func (x *Change) GetContentHash() []byte {
 func (x *Change) GetClientMtimeUnixMs() int64 {
 	if x != nil {
 		return x.ClientMtimeUnixMs
+	}
+	return 0
+}
+
+func (x *Change) GetMountNsId() int64 {
+	if x != nil {
+		return x.MountNsId
 	}
 	return 0
 }
@@ -2015,7 +2034,7 @@ const file_dbx_v1_metadata_proto_rawDesc = "" +
 	"\x11ListFolderRequest\x12\x13\n" +
 	"\x05ns_id\x18\x01 \x01(\x03R\x04nsId\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x1c\n" +
-	"\trecursive\x18\x03 \x01(\bR\trecursive\"\xf3\x01\n" +
+	"\trecursive\x18\x03 \x01(\bR\trecursive\"\x93\x02\n" +
 	"\tFileEntry\x12\x17\n" +
 	"\afile_id\x18\x01 \x01(\tR\x06fileId\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x15\n" +
@@ -2024,7 +2043,8 @@ const file_dbx_v1_metadata_proto_rawDesc = "" +
 	"\x04size\x18\x05 \x01(\x03R\x04size\x12(\n" +
 	"\x06blocks\x18\x06 \x03(\v2\x10.dbx.v1.BlockRefR\x06blocks\x12!\n" +
 	"\fcontent_hash\x18\a \x01(\fR\vcontentHash\x12/\n" +
-	"\x14client_mtime_unix_ms\x18\b \x01(\x03R\x11clientMtimeUnixMs\"\xe3\x01\n" +
+	"\x14client_mtime_unix_ms\x18\b \x01(\x03R\x11clientMtimeUnixMs\x12\x1e\n" +
+	"\vmount_ns_id\x18\t \x01(\x03R\tmountNsId\"\xe3\x01\n" +
 	"\x11CommitFileRequest\x12\x13\n" +
 	"\x05ns_id\x18\x01 \x01(\x03R\x04nsId\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x17\n" +
@@ -2090,7 +2110,7 @@ const file_dbx_v1_metadata_proto_rawDesc = "" +
 	"\n" +
 	"new_cursor\x18\x02 \x01(\x03R\tnewCursor\x12\x19\n" +
 	"\bhas_more\x18\x03 \x01(\bR\ahasMore\x12\x14\n" +
-	"\x05reset\x18\x04 \x01(\bR\x05reset\"\xad\x02\n" +
+	"\x05reset\x18\x04 \x01(\bR\x05reset\"\xcd\x02\n" +
 	"\x06Change\x12\x17\n" +
 	"\afile_id\x18\x01 \x01(\tR\x06fileId\x12\x0e\n" +
 	"\x02op\x18\x02 \x01(\tR\x02op\x12\x12\n" +
@@ -2103,7 +2123,8 @@ const file_dbx_v1_metadata_proto_rawDesc = "" +
 	"\x03seq\x18\t \x01(\x03R\x03seq\x12!\n" +
 	"\fcontent_hash\x18\n" +
 	" \x01(\fR\vcontentHash\x12/\n" +
-	"\x14client_mtime_unix_ms\x18\v \x01(\x03R\x11clientMtimeUnixMs\"-\n" +
+	"\x14client_mtime_unix_ms\x18\v \x01(\x03R\x11clientMtimeUnixMs\x12\x1e\n" +
+	"\vmount_ns_id\x18\f \x01(\x03R\tmountNsId\"-\n" +
 	"\x16GetLatestCursorRequest\x12\x13\n" +
 	"\x05ns_id\x18\x01 \x01(\x03R\x04nsId\"1\n" +
 	"\x17GetLatestCursorResponse\x12\x16\n" +

@@ -4,7 +4,7 @@
 
 ## 專案現況
 
-Dropbox-like 多裝置文件同步系統（中型規模：數千～數萬用戶）。M0（開發環境）、M1（單裝置上傳下載）、M2（多裝置同步：journal、通知、三棵樹 Planner、daemon，design.md §7.8）已完成；**M3（衝突與版本）** 已實作：§6.4 全部衝突情境的 e2e、版本歷史與回收站（`ListRevisions` / `RestoreRevision` / `ListDeleted`，§6.7）、資料夾刪除帶 `cursor` 防止刪掉沒看過的變更、`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除的確認 / 拒絕流程。下一步是 M4（分享資料夾、多 namespace）。
+Dropbox-like 多裝置文件同步系統（中型規模：數千～數萬用戶）。M0（開發環境）、M1（單裝置上傳下載）、M2（多裝置同步：journal、通知、三棵樹 Planner、daemon，design.md §7.8）已完成；**M3（衝突與版本）** 已實作：§6.4 全部衝突情境的 e2e、版本歷史與回收站（`ListRevisions` / `RestoreRevision` / `ListDeleted`，§6.7）、資料夾刪除帶 `cursor` 防止刪掉沒看過的變更、`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除的確認 / 拒絕流程。**M4（分享資料夾）** 已實作：`SharingService`（分享、成員、掛載，design.md §8.1）、掛載點是成員 root namespace 中帶 `mount_ns_id` 的資料夾列、客戶端每個 namespace 一個引擎（`Syncer`，§8.4）、viewer 唯讀規劃、多 namespace 通知訂閱。下一步是 M5（Web 與營運）。
 完整設計見 `docs/design.md`，實作前先讀相關章節；設計若需變更，先更新文檔再改程式。
 
 - 溝通與文檔使用繁體中文；程式碼、識別字、commit message 使用英文。
@@ -48,15 +48,15 @@ cmd/{server,client,admin}   進入點；server 以子命令啟動不同服務；
 internal/chunker            FastCDC（min 1MB / avg 4MB / max 16MB）；gear table 與 golden 測試是儲存格式，不可改
 internal/dbxpath            路徑正規化（NFC、path_lower、子樹範圍），伺服器與客戶端共用
 internal/{auth,access}      AuthService、JWT interceptor；namespace 角色檢查
-internal/metadata           MetadataService（所有 metadata 寫入的唯一入口）
+internal/metadata           MetadataService（所有 metadata 寫入的唯一入口）與 SharingService（sharing.go）
 internal/blockstore         Block Service：缺少的 block、presigned URL、下載權限
 internal/rpcserver          api 角色的 gRPC server 組裝（interceptor、註冊、優雅關閉）
 internal/{clientapi,transfer}  客戶端：連線與 token 更新；整個資料夾上傳 / 下載
 internal/testutil/pgtest    整合測試用：每個測試建立獨立的已 migrate 資料庫
-internal/syncengine         Planner（純函式）、Schedule、執行器、同步輪次與 daemon 迴圈
+internal/syncengine         Planner（純函式）、Schedule、執行器、同步輪次與 daemon 迴圈；Syncer 協調多個 namespace
 internal/syncignore         .syncignore（gitignore 語法、不分大小寫）的比對
 internal/watcher            fsnotify（遞迴加 watch、debounce）；只負責觸發輪次
-internal/localdb            客戶端 SQLite（remote / synced / local_index / excluded / meta）
+internal/localdb            客戶端 SQLite（remote / synced / local_index / excluded / mounts / meta）
 internal/{config,logging,lifecycle,database}  共用基礎（已建立）
 internal/blobstore          BlobStore 介面 + s3/（已建立）、gcs/（M6）
 internal/notify             Redis 發布、notify 角色的 WebSocket hub；notify/wire 是客戶端共用的訊息格式
@@ -99,14 +99,16 @@ bin/client --config-dir .dev/clientA approve-deletes         # 或 reject-delete
 bin/client --config-dir .dev/clientA exclude /big            # 選擇性同步；include / excluded
 bin/client --config-dir .dev/clientA history /a.txt          # 版本歷史；restore /a.txt REV
 bin/client --config-dir .dev/clientA trash                   # 回收站（30 天）；undelete /a.txt [--to PATH]
+bin/client --config-dir .dev/clientA share /proj             # 分享；invite /proj b@example.com [--role viewer]
+bin/client --config-dir .dev/clientA shares                  # 所屬的分享資料夾；members / remove-member / leave / mount NS_ID
 bin/client --config-dir .dev/clientA upload ~/data /proj     # M1 一次性指令仍可用（download、ls -r）
 ```
 
-一個 config 目錄只對應一個同步根目錄（記在 `<config-dir>/state.db`）；要換根目錄就換 config 目錄。exclude / approve-deletes 等指令寫 state.db，執行中的 daemon 每 2 秒檢查一次。
+一個 config 目錄只對應一個同步根目錄（記在 `<config-dir>/state.db`）；要換根目錄就換 config 目錄。每個掛載的分享資料夾另有 `<config-dir>/ns/<ns_id>.db`。exclude / approve-deletes 等指令寫這些狀態檔並更新 state.db 的 `control_seq`，執行中的 daemon 每 2 秒檢查一次。指令中的路徑都是同步根目錄下的路徑，經掛載點換算成 (namespace, 路徑)。
 
 整合測試以環境變數開關：`DBX_TEST_S3=1`（MinIO）、`DBX_TEST_DATABASE_URL`（會刪光該資料庫的表，只能指向測試用資料庫）。需要資料庫的新測試用 `pgtest.New(t)`，它會在同一個 server 上建立獨立的資料庫，避免和 migration 測試互刪表。`test/e2e` 兩個變數都要；通知相關測試（`TestNotifyService`、`TestDaemonConvergence`）另需 `DBX_REDIS_URL`（`make test-integration` 會從 `.env` 帶入）。
 
-同步引擎的測試：`internal/syncengine` 的 `TestPlan` 是三方比對的表格測試（新規則先加一列；忽略 / 排除規則在 `TestPlanIgnoreAndExclude`）；`test/e2e` 的 `TestConflictScenarios` 逐一跑 §6.4 的衝突情境並檢查零遺失（新情境加一列）；`test/e2e` 的 `TestSyncProperty` 是隨機多裝置操作的性質測試，`DBX_PROPERTY_SEEDS=200` 跑更多種子、`DBX_PROPERTY_SEED=k` 重跑失敗的種子（失敗時會印出操作序列與三棵樹）。
+同步引擎的測試：`internal/syncengine` 的 `TestPlan` 是三方比對的表格測試（新規則先加一列；忽略 / 排除規則在 `TestPlanIgnoreAndExclude`，掛載點與 viewer 唯讀規則在 `TestPlanMountsAndReadOnly`）；`test/e2e` 的 `TestSharingServer`（分享語意與權限）與 `TestSharedFolderSync`（三個用戶協作，M4 完成標準）；`test/e2e` 的 `TestConflictScenarios` 逐一跑 §6.4 的衝突情境並檢查零遺失（新情境加一列）；`test/e2e` 的 `TestSyncProperty` 是隨機多裝置操作的性質測試，`DBX_PROPERTY_SEEDS=200` 跑更多種子、`DBX_PROPERTY_SEED=k` 重跑失敗的種子（失敗時會印出操作序列與三棵樹）。
 
 ## 不可違反的設計原則
 
@@ -136,4 +138,5 @@ bin/client --config-dir .dev/clientA upload ~/data /proj     # M1 一次性指�
 - **Delta 粒度維持 block 層級**（FastCDC 平均 4 MB），不做 rsync 式 delta。
 - **Block 存原始內容，暫不壓縮**（M1 決定，design.md §4.3）：presigned PUT 綁 `x-amz-checksum-sha256 = block hash`，物件存在即代表內容已驗證，伺服器不需重算。要加壓縮得先設計驗證流程。
 - **M1 auth**：帳密（argon2id）+ 15 分鐘 JWT + 輪換式 refresh token（重用已輪換的 token 會撤銷該裝置）。token 暫存在客戶端 config 目錄的 `credentials.json`（0600）；keychain 與 Device Authorization Grant 延到 M5。
+- **分享資料夾（M4）**：掛載點是成員 root namespace 中的 `files` 列（`mount_ns_id`），取代 `namespace_members.mount_path`；分享時項目連同 revision 搬到新 namespace、`file_id` 不變，客戶端因此可把 Synced tree 直接交接、不重傳。新成員自動掛載（邀請 / 接受流程、刪除 namespace、Redis 角色快取延到 M5）。不支援巢狀分享。
 - **檔案移動會新增一筆沿用原 blocklist 的 revision**，讓 `latest_rev` 永遠指向 revision，`parent_rev` 也能擋並行移動（design.md §5.3）。

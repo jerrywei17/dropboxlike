@@ -10,6 +10,9 @@
 //	client [--config-dir DIR] exclude REMOTE_DIR | include REMOTE_DIR | excluded
 //	client [--config-dir DIR] history REMOTE_PATH | restore REMOTE_PATH REV
 //	client [--config-dir DIR] trash [REMOTE_DIR] | undelete [--to PATH] REMOTE_PATH
+//	client [--config-dir DIR] share REMOTE_DIR | shares | members SHARED_DIR
+//	client [--config-dir DIR] invite [--role R] SHARED_DIR EMAIL | remove-member SHARED_DIR EMAIL
+//	client [--config-dir DIR] leave SHARED_DIR | mount NS_ID [REMOTE_PATH]
 //	client [--config-dir DIR] upload LOCAL_DIR [REMOTE_DIR]
 //	client [--config-dir DIR] download REMOTE_DIR LOCAL_DIR
 //	client [--config-dir DIR] ls [-r] [REMOTE_PATH]
@@ -67,6 +70,14 @@ commands:
   restore REMOTE_PATH REV             make an old revision current again
   trash [REMOTE_DIR]                  list deleted files and folders (30 days)
   undelete [--to PATH] REMOTE_PATH    bring a deleted file or folder back
+  share REMOTE_DIR                    turn a folder into a shared folder
+  shares                              list shared folders you belong to
+  members SHARED_DIR                  list a shared folder's members
+  invite [--role editor|viewer] SHARED_DIR EMAIL
+                                      add a member (or change their role)
+  remove-member SHARED_DIR EMAIL      remove a member (owner only)
+  leave SHARED_DIR                    leave a shared folder
+  mount NS_ID [REMOTE_PATH]           mount a shared folder again
   upload LOCAL_DIR [REMOTE_DIR]       push a folder (default REMOTE_DIR: /)
   download REMOTE_DIR LOCAL_DIR       fetch a folder
   ls [-r] [REMOTE_PATH]
@@ -142,6 +153,20 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return a.trash(ctx, rest)
 	case "undelete":
 		return a.undelete(ctx, rest)
+	case "share":
+		return a.share(ctx, rest)
+	case "shares":
+		return a.shares(ctx, rest)
+	case "members":
+		return a.members(ctx, rest)
+	case "invite":
+		return a.invite(ctx, rest)
+	case "remove-member":
+		return a.removeMember(ctx, rest, false)
+	case "leave":
+		return a.removeMember(ctx, rest, true)
+	case "mount":
+		return a.mount(ctx, rest)
 	case "upload":
 		return a.upload(ctx, rest)
 	case "download":
@@ -407,31 +432,49 @@ func (a *app) ls(ctx context.Context, args []string) error {
 	if fs.NArg() == 1 {
 		path = fs.Arg(0)
 	}
-	sess, conn, err := clientapi.Connect(a.configDir)
+	s, ns, inner, err := a.resolveRemote(ctx, path)
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	stream, err := dbxv1.NewMetadataServiceClient(conn).ListFolder(ctx, &dbxv1.ListFolderRequest{
-		NsId: sess.Credentials().RootNSID, Path: path, Recursive: *recursive,
-	})
+	defer s.Close()
+	return a.lsNamespace(ctx, s, ns, inner, *recursive)
+}
+
+// lsNamespace lists a folder of a namespace; with recursive, the shared
+// folders mounted in it are listed too.
+func (a *app) lsNamespace(ctx context.Context, s *server, ns int64, path string, recursive bool) error {
+	stream, err := s.meta.ListFolder(ctx, &dbxv1.ListFolderRequest{NsId: ns, Path: path, Recursive: recursive})
 	if err != nil {
 		return err
 	}
+	var mounts []int64
 	for {
 		e, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
-			return nil
+			break
 		}
 		if err != nil {
 			return err
 		}
-		if e.GetIsDir() {
-			fmt.Fprintf(a.stdout, "%12s  %6s  %s/\n", "-", "-", e.GetPath())
-		} else {
-			fmt.Fprintf(a.stdout, "%12d  r%-5d  %s\n", e.GetSize(), e.GetRev(), e.GetPath())
+		p := s.table.outer(ns, e.GetPath())
+		switch {
+		case e.GetMountNsId() != 0:
+			fmt.Fprintf(a.stdout, "%12s  %6s  %s/  (shared folder, namespace %d)\n", "-", "-", p, e.GetMountNsId())
+			mounts = append(mounts, e.GetMountNsId())
+		case e.GetIsDir():
+			fmt.Fprintf(a.stdout, "%12s  %6s  %s/\n", "-", "-", p)
+		default:
+			fmt.Fprintf(a.stdout, "%12d  r%-5d  %s\n", e.GetSize(), e.GetRev(), p)
 		}
 	}
+	if recursive {
+		for _, m := range mounts {
+			if err := a.lsNamespace(ctx, s, m, "/", true); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func human(n int64) string {
@@ -493,17 +536,20 @@ func (a *app) sync(ctx context.Context, args []string) error {
 	if device == "" {
 		device, _ = os.Hostname()
 	}
-	eng := &syncengine.Engine{
-		Root: root, DB: db, Meta: dbxv1.NewMetadataServiceClient(conn), Blocks: dbxv1.NewBlockServiceClient(conn),
-		HTTP: transfer.NewHTTPClient(), NS: cred.RootNSID, Device: device, Log: log,
+	syncer := &syncengine.Syncer{
+		Root: root, ConfigDir: a.configDir, DB: db,
+		Meta: dbxv1.NewMetadataServiceClient(conn), Blocks: dbxv1.NewBlockServiceClient(conn),
+		Sharing: dbxv1.NewSharingServiceClient(conn),
+		HTTP:    transfer.NewHTTPClient(), NS: cred.RootNSID, Device: device, Log: log,
 	}
-	if err := eng.Prepare(); err != nil {
+	if err := syncer.Prepare(); err != nil {
 		return err
 	}
+	defer syncer.Close()
 
 	if *once {
 		for round := 0; round < 100; round++ {
-			res, err := eng.Cycle(ctx)
+			res, err := syncer.Cycle(ctx)
 			if err != nil {
 				return err
 			}
@@ -531,12 +577,12 @@ func (a *app) sync(ctx context.Context, args []string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() { _ = w.Run(ctx, wake.Wake) }()
-	go syncengine.FollowNotifications(ctx, sess, db, cred.RootNSID, wake, log)
+	go syncengine.FollowNotifications(ctx, sess, syncer.Cursors, wake, log)
 	go syncengine.WatchControl(ctx, db, wake)
 
 	fmt.Fprintf(a.stdout, "syncing %s (Ctrl-C to stop)\n", root)
 	idle := false
-	return eng.Run(ctx, wake, func(res syncengine.Result, err error) {
+	return syncer.Run(ctx, wake, func(res syncengine.Result, err error) {
 		if err != nil {
 			return
 		}
@@ -576,11 +622,30 @@ func (a *app) status(args []string) error {
 	}
 	fmt.Fprintf(a.stdout, "sync root:      %s\nnamespace:      %s\ncursor:         %s\nsynced entries: %s\n",
 		st[localdb.KeySyncRoot], st[localdb.KeyNS], st[localdb.KeyCursor], st["synced_entries"])
+	a.printStatusDetails(st)
+	mounts, err := a.mountDBs(db)
+	if err != nil {
+		return err
+	}
+	defer closeMounts(mounts)
+	for _, m := range mounts {
+		st, err := syncengine.Status(m.db)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(a.stdout, "\nshared folder:  %s (namespace %d)\ncursor:         %s\nsynced entries: %s\n",
+			m.path, m.ns, st[localdb.KeyCursor], st["synced_entries"])
+		a.printStatusDetails(st)
+	}
+	return nil
+}
+
+func (a *app) printStatusDetails(st map[string]string) {
 	if n := st["excluded"]; n != "0" {
 		fmt.Fprintf(a.stdout, "excluded:       %s folders (see `client excluded`)\n", n)
 	}
 	if p := st[localdb.KeyPendingDeletes]; p != "" {
-		fmt.Fprintf(a.stdout, "\npaused deletes: %s entries would be deleted on the server, for example:\n", p)
+		fmt.Fprintf(a.stdout, "paused deletes: %s entries would be deleted on the server, for example:\n", p)
 		for _, path := range pendingPaths(st[localdb.KeyPendingDeletePaths]) {
 			fmt.Fprintf(a.stdout, "  %s\n", path)
 		}
@@ -593,5 +658,4 @@ func (a *app) status(args []string) error {
 			fmt.Fprintln(a.stdout, "run `client approve-deletes` to delete them, or `client reject-deletes` to keep them")
 		}
 	}
-	return nil
 }

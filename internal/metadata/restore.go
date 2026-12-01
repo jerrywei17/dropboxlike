@@ -228,6 +228,9 @@ func (r *restorer) ensureParents(ctx context.Context, path string) (string, erro
 			if !live.IsDir {
 				return "", status.Error(codes.FailedPrecondition, "a parent of the restore path is a file")
 			}
+			if live.MountNS != 0 {
+				return "", errUnderMount
+			}
 			canonical = live.Path
 			continue
 		}

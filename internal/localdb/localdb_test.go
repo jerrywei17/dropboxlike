@@ -192,3 +192,61 @@ func TestExcludedAndControl(t *testing.T) {
 		t.Errorf("approved %q, control seq %q", v, seq())
 	}
 }
+
+// TestTakeSubtree: a folder that became a mount point hands its Synced
+// entries and hash cache over, relative to the folder (design.md §8.4).
+func TestTakeSubtree(t *testing.T) {
+	db := open(t)
+	for _, e := range []SyncedEntry{
+		{FileID: "p", Path: "/Proj", IsDir: true},
+		{FileID: "a", Path: "/Proj/Spec.md", ContentHash: []byte("1")},
+		{FileID: "b", Path: "/proj/Ü/x", ContentHash: []byte("2")},
+		{FileID: "c", Path: "/Projects/y"},
+	} {
+		if err := db.PutSynced(e, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idx := map[string]IndexEntry{"/proj/spec.md": {ContentHash: []byte("1")}, "/projects/y": {ContentHash: []byte("3")}}
+	if err := db.UpdateIndex(idx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PutRemote(RemoteEntry{FileID: "p", Path: "/Proj", IsDir: true, MountNS: 7}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, gotIdx, err := db.TakeSubtree("/Proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := map[string]string{}
+	for _, e := range got {
+		paths[e.FileID] = e.Path
+	}
+	if len(paths) != 2 || paths["a"] != "/Spec.md" || paths["b"] != "/Ü/x" {
+		t.Fatalf("taken: %v", paths)
+	}
+	if len(gotIdx) != 1 || string(gotIdx["/spec.md"].ContentHash) != "1" {
+		t.Fatalf("taken index: %v", gotIdx)
+	}
+	left, _ := db.Synced()
+	if len(left) != 2 || left["p"].Path != "/Proj" || left["c"].Path != "/Projects/y" {
+		t.Fatalf("left: %v", left)
+	}
+	if r, _ := db.Remote(); r["p"].MountNS != 7 {
+		t.Fatal("mount_ns not stored")
+	}
+
+	if err := db.SetMount(7, "p"); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := db.Mounts(); m[7] != "p" {
+		t.Fatalf("mounts: %v", m)
+	}
+	if err := db.SetMount(7, ""); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := db.Mounts(); len(m) != 0 {
+		t.Fatalf("mounts after removal: %v", m)
+	}
+}

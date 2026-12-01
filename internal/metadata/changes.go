@@ -57,6 +57,9 @@ func (s *Service) GetLatestCursor(ctx context.Context, req *dbxv1.GetLatestCurso
 // ListChanges returns the journal after cursor. Each change is joined with
 // the revision it names, so it carries the file's full state at that seq.
 //
+// The files row of an entry may be gone: moved into a shared namespace
+// (ShareFolder) or a removed mount point, hence the LEFT JOIN.
+//
 // Writers hold the namespace row lock from seq allocation to commit, so a
 // transaction with a higher seq cannot commit before one with a lower seq:
 // a reader never sees seq n+1 without n.
@@ -88,10 +91,11 @@ func (s *Service) ListChanges(ctx context.Context, req *dbxv1.ListChangesRequest
 	}
 
 	rows, err := s.DB.Query(ctx, `
-		SELECT j.seq, j.file_id, j.op, j.path, coalesce(j.old_path, ''), coalesce(j.rev, 0), f.is_dir,
-		       coalesce(r.size, 0), r.blocklist, r.block_sizes, r.content_hash, r.client_mtime
+		SELECT j.seq, j.file_id, j.op, j.path, coalesce(j.old_path, ''), coalesce(j.rev, 0), coalesce(f.is_dir, false),
+		       coalesce(r.size, 0), r.blocklist, r.block_sizes, r.content_hash, r.client_mtime,
+		       CASE WHEN j.op = 'delete' THEN 0 ELSE coalesce(f.mount_ns_id, 0) END
 		FROM journal j
-		JOIN files f ON f.ns_id = j.ns_id AND f.file_id = j.file_id
+		LEFT JOIN files f ON f.ns_id = j.ns_id AND f.file_id = j.file_id
 		LEFT JOIN file_revisions r
 		       ON r.ns_id = j.ns_id AND r.file_id = j.file_id AND r.rev = j.rev AND j.op <> 'delete'
 		WHERE j.ns_id = $1 AND j.seq > $2
@@ -113,7 +117,7 @@ func (s *Service) ListChanges(ctx context.Context, req *dbxv1.ListChangesRequest
 		var sizes []int32
 		var mtime *time.Time
 		if err := rows.Scan(&c.Seq, &id, &c.Op, &c.Path, &c.OldPath, &c.Rev, &c.IsDir,
-			&c.Size, &blocklist, &sizes, &c.ContentHash, &mtime); err != nil {
+			&c.Size, &blocklist, &sizes, &c.ContentHash, &mtime, &c.MountNsId); err != nil {
 			return nil, err
 		}
 		c.FileId = id.String()

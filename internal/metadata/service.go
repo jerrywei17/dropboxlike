@@ -325,6 +325,9 @@ func (s *Service) CreateFolder(ctx context.Context, req *dbxv1.CreateFolderReque
 			if !f.IsDir {
 				return status.Error(codes.AlreadyExists, "a file exists at this path")
 			}
+			if f.MountNS != 0 {
+				return status.Error(codes.AlreadyExists, "a shared folder is mounted at this path")
+			}
 			resp = &dbxv1.CreateFolderResponse{FileId: f.FileID.String(), Rev: f.LatestRev}
 			return nil
 		}
@@ -393,7 +396,8 @@ func (s *Service) ListFolder(req *dbxv1.ListFolderRequest, stream grpc.ServerStr
 
 	rows, err := s.DB.Query(ctx, `
 		SELECT f.file_id, f.path, f.is_dir, coalesce(f.latest_rev, 0),
-		       coalesce(r.size, 0), r.blocklist, r.block_sizes, r.content_hash, r.client_mtime
+		       coalesce(r.size, 0), r.blocklist, r.block_sizes, r.content_hash, r.client_mtime,
+		       coalesce(f.mount_ns_id, 0)
 		FROM files f
 		LEFT JOIN file_revisions r ON r.ns_id = f.ns_id AND r.file_id = f.file_id AND r.rev = f.latest_rev
 		WHERE f.ns_id = $1 AND NOT f.is_deleted
@@ -410,7 +414,7 @@ func (s *Service) ListFolder(req *dbxv1.ListFolderRequest, stream grpc.ServerStr
 		var blocklist [][]byte
 		var sizes []int32
 		var mtime *time.Time
-		if err := rows.Scan(&id, &e.Path, &e.IsDir, &e.Rev, &e.Size, &blocklist, &sizes, &e.ContentHash, &mtime); err != nil {
+		if err := rows.Scan(&id, &e.Path, &e.IsDir, &e.Rev, &e.Size, &blocklist, &sizes, &e.ContentHash, &mtime, &e.MountNsId); err != nil {
 			return err
 		}
 		e.FileId = id.String()
@@ -698,6 +702,12 @@ func (s *Service) DeleteFile(ctx context.Context, req *dbxv1.DeleteFileRequest) 
 		if _, err := tx.Exec(ctx, `
 			UPDATE files SET is_deleted = true, deleted_at = now(), deleted_seq = $3
 			WHERE ns_id = $1 AND file_id = ANY($2)`, nsID, ids, seq); err != nil {
+			return err
+		}
+		// Mount points never go to the trash: deleting one unmounts the
+		// namespace (design.md §8.1); Mount brings it back.
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM files WHERE ns_id = $1 AND file_id = ANY($2) AND mount_ns_id IS NOT NULL`, nsID, ids); err != nil {
 			return err
 		}
 		if _, err := chargeQuota(ctx, tx, owner, -freed); err != nil {

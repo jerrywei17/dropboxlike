@@ -33,11 +33,13 @@ type fileRow struct {
 	Size        int64
 	DeletedAt   *time.Time
 	DeletedSeq  int64 // delete batch (design.md §6.7); 0 if never deleted
+	MountNS     int64 // a mount point of this namespace (design.md §8.1); 0 otherwise
 }
 
 const fileRowSelect = `
 	SELECT f.file_id, f.path, f.path_lower, f.is_dir, coalesce(f.latest_rev, 0), f.is_deleted,
-	       r.content_hash, coalesce(r.size, 0), f.deleted_at, coalesce(f.deleted_seq, 0)
+	       r.content_hash, coalesce(r.size, 0), f.deleted_at, coalesce(f.deleted_seq, 0),
+	       coalesce(f.mount_ns_id, 0)
 	FROM files f
 	LEFT JOIN file_revisions r ON r.ns_id = f.ns_id AND r.file_id = f.file_id AND r.rev = f.latest_rev
 	WHERE f.ns_id = $1 AND `
@@ -45,7 +47,7 @@ const fileRowSelect = `
 func scanFileRow(row pgx.Row) (*fileRow, error) {
 	var f fileRow
 	err := row.Scan(&f.FileID, &f.Path, &f.PathLower, &f.IsDir, &f.LatestRev, &f.Deleted, &f.ContentHash, &f.Size,
-		&f.DeletedAt, &f.DeletedSeq)
+		&f.DeletedAt, &f.DeletedSeq, &f.MountNS)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -65,9 +67,14 @@ func liveByPath(ctx context.Context, q querier, nsID int64, path string) (*fileR
 	return scanFileRow(q.QueryRow(ctx, fileRowSelect+`f.path_lower = $2 AND NOT f.is_deleted`, nsID, dbxpath.Lower(path)))
 }
 
+// errUnderMount: nothing lives under a mount point; its contents are in
+// the mounted namespace (design.md §8.1).
+var errUnderMount = status.Error(codes.FailedPrecondition, "parent is a shared folder mount; write to its namespace")
+
 // placeUnderParent checks that the parent of path is the root or a live
-// folder and returns path rebuilt on the parent's stored spelling, so a
-// subtree always shares its folder's exact path prefix.
+// folder (not a mount point) and returns path rebuilt on the parent's
+// stored spelling, so a subtree always shares its folder's exact path
+// prefix.
 func placeUnderParent(ctx context.Context, q querier, nsID int64, path string) (string, error) {
 	parent := dbxpath.Parent(path)
 	if parent == dbxpath.Root {
@@ -82,6 +89,9 @@ func placeUnderParent(ctx context.Context, q querier, nsID int64, path string) (
 	}
 	if !p.IsDir {
 		return "", status.Error(codes.FailedPrecondition, "parent is a file")
+	}
+	if p.MountNS != 0 {
+		return "", errUnderMount
 	}
 	return p.Path + "/" + dbxpath.Base(path), nil
 }

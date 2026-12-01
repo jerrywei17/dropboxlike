@@ -1,0 +1,110 @@
+syntax = "proto3";
+
+package dbx.v1;
+
+option go_package = "dropboxlike/proto/dbx/v1;dbxv1";
+
+// SharingService manages shared namespaces and their members. A member
+// sees a shared namespace through a mount point: a folder entry in their
+// root namespace with mount_ns_id set (design.md §8.1).
+service SharingService {
+  // ShareFolder turns a folder of the caller's root namespace into a new
+  // shared namespace owned by the caller; the folder becomes its mount.
+  rpc ShareFolder(ShareFolderRequest) returns (ShareFolderResponse);
+  // ListNamespaces lists the caller's namespaces, root included.
+  rpc ListNamespaces(ListNamespacesRequest) returns (ListNamespacesResponse);
+  // ListMembers lists the members of a namespace the caller belongs to.
+  rpc ListMembers(ListMembersRequest) returns (ListMembersResponse);
+  // SetMember adds a member (mounted right away) or changes a role.
+  // Owner only.
+  rpc SetMember(SetMemberRequest) returns (SetMemberResponse);
+  // RemoveMember removes a member and their mount. The owner removes
+  // others; any other member may remove themselves (leave).
+  rpc RemoveMember(RemoveMemberRequest) returns (RemoveMemberResponse);
+  // Mount mounts a namespace the caller belongs to but has no mount of.
+  rpc Mount(MountRequest) returns (MountResponse);
+}
+
+message ShareFolderRequest {
+  // Folder in the caller's root namespace.
+  string path = 1;
+}
+
+message ShareFolderResponse {
+  int64 ns_id = 1;
+  // The folder's entry, now the caller's mount point.
+  string mount_file_id = 2;
+  // Entries moved into the new namespace.
+  int32 moved = 3;
+}
+
+message ListNamespacesRequest {}
+
+message NamespaceInfo {
+  int64 ns_id = 1;
+  // root | shared
+  string kind = 2;
+  // The shared folder's name; empty for the root namespace.
+  string name = 3;
+  // owner | editor | viewer
+  string role = 4;
+  int64 owner_user_id = 5;
+  string owner_email = 6;
+  // The caller's mount point in their root namespace; empty when not
+  // mounted (and for the root namespace itself).
+  string mount_path = 7;
+  string mount_file_id = 8;
+}
+
+message ListNamespacesResponse {
+  repeated NamespaceInfo namespaces = 1;
+}
+
+message ListMembersRequest {
+  int64 ns_id = 1;
+}
+
+message Member {
+  int64 user_id = 1;
+  string email = 2;
+  string role = 3;
+}
+
+message ListMembersResponse {
+  repeated Member members = 1;
+}
+
+message SetMemberRequest {
+  int64 ns_id = 1;
+  string email = 2;
+  // editor | viewer
+  string role = 3;
+}
+
+message SetMemberResponse {
+  int64 user_id = 1;
+  // False if only the role changed.
+  bool added = 2;
+  // Where the new member's mount is, in their root namespace.
+  string mount_path = 3;
+}
+
+message RemoveMemberRequest {
+  int64 ns_id = 1;
+  // Empty: the caller leaves.
+  string email = 2;
+}
+
+message RemoveMemberResponse {}
+
+message MountRequest {
+  int64 ns_id = 1;
+  // Where to mount, in the caller's root namespace. Empty: "/<name>", or
+  // the first free "/<name> (n)".
+  string path = 2;
+}
+
+message MountResponse {
+  string file_id = 1;
+  string path = 2;
+}

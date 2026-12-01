@@ -66,6 +66,9 @@ message FileEntry {
   repeated BlockRef blocks = 6;
   bytes content_hash = 7;
   int64 client_mtime_unix_ms = 8;
+  // Set on a mount point (a folder in a root namespace): the namespace
+  // mounted there (design.md §8.1).
+  int64 mount_ns_id = 9;
 }
 
 message CommitFileRequest {
@@ -184,6 +187,8 @@ message Change {
   int64 seq = 9;
   bytes content_hash = 10;
   int64 client_mtime_unix_ms = 11;
+  // Set on a mount point: the namespace mounted there (design.md §8.1).
+  int64 mount_ns_id = 12;
 }
 
 message GetLatestCursorRequest {

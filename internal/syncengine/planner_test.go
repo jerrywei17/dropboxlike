@@ -428,3 +428,73 @@ func TestPlanIgnoreAndExclude(t *testing.T) {
 		})
 	}
 }
+
+// TestPlanMountsAndReadOnly covers shared folders (design.md §8.4): mount
+// points in the root namespace are folders that are never merged with a
+// local one, and a viewer's plan never sends anything to the server.
+func TestPlanMountsAndReadOnly(t *testing.T) {
+	tests := []struct {
+		name     string
+		mounts   map[string]int64 // remote file_id → mounted namespace
+		readOnly bool
+		synced   []sn
+		remote   []rn
+		local    []ln
+		want     []string
+	}{
+		{name: "mount added, nothing local: create the folder", mounts: map[string]int64{"m": 7},
+			remote: []rn{{"m", "/S", true, "", 4}}, want: []string{"mkdir-local m"}},
+		{name: "mount added where a local folder is: conflict copy, never merged", mounts: map[string]int64{"m": 7},
+			remote: []rn{{"m", "/S", true, "", 4}}, local: []ln{{"/S", true, "", 3, false}},
+			want: []string{"conflict m -> /S" + conflictTag}},
+		{name: "plain remote folder add over a local folder still merges",
+			remote: []rn{{"m", "/S", true, "", 4}}, local: []ln{{"/S", true, "", 3, false}},
+			want: []string{"link m"}},
+		{name: "synced folder became a mount (shared): link", mounts: map[string]int64{"d": 7},
+			synced: []sn{{"d", "/S", true, "", 3}}, remote: []rn{{"d", "/S", true, "", 9}},
+			local: []ln{{"/S", true, "", 3, false}}, want: []string{"link d"}},
+		{name: "mount folder deleted locally: unmount", mounts: map[string]int64{"m": 7},
+			synced: []sn{{"m", "/S", true, "", 3}}, remote: []rn{{"m", "/S", true, "", 4}},
+			want: []string{"delete-remote m"}},
+		{name: "mount folder renamed locally: move the mount point", mounts: map[string]int64{"m": 7},
+			synced: []sn{{"m", "/S", true, "", 3}}, remote: []rn{{"m", "/S", true, "", 4}},
+			local: []ln{{"/T", true, "", 3, false}}, want: []string{"move-remote m -> /T"}},
+
+		{name: "read-only: local edit is evicted, then fetched again", readOnly: true,
+			synced: []sn{base()}, remote: []rn{{"f", "/a.txt", false, "v1", 1}},
+			local: []ln{{"/a.txt", false, "v2", 10, false}}, want: []string{"evict f"}},
+		{name: "read-only: local add is evicted", readOnly: true,
+			local: []ln{{"/new.txt", false, "n", 20, false}}, want: []string{"evict /new.txt"}},
+		{name: "read-only: local delete is fetched again", readOnly: true,
+			synced: []sn{base()}, remote: []rn{{"f", "/a.txt", false, "v1", 1}}, want: []string{"download f"}},
+		{name: "read-only: local rename is reverted", readOnly: true,
+			synced: []sn{base()}, remote: []rn{{"f", "/a.txt", false, "v1", 1}},
+			local: []ln{{"/b.txt", false, "v1", 10, false}}, want: []string{"move-local f -> /a.txt"}},
+		{name: "read-only: new folder is evicted whole", readOnly: true,
+			local: []ln{{"/n", true, "", 30, false}, {"/n/x.txt", false, "x", 31, false}}, want: []string{"evict /n"}},
+		{name: "read-only: deleted folder is re-created and refilled", readOnly: true,
+			synced: []sn{{"d", "/d", true, "", 1}, {"x", "/d/x.txt", false, "x", 2}},
+			remote: []rn{{"d", "/d", true, "", 1}, {"x", "/d/x.txt", false, "x", 1}},
+			want:   []string{"mkdir-local d", "download x"}},
+		{name: "read-only: local edit vs remote delete is evicted", readOnly: true,
+			synced: []sn{base()}, local: []ln{{"/a.txt", false, "v2", 10, false}}, want: []string{"evict /a.txt"}},
+		{name: "read-only: remote edits still arrive", readOnly: true,
+			synced: []sn{base()}, remote: []rn{{"f", "/a.txt", false, "v2", 5}},
+			local: []ln{{"/a.txt", false, "v1", 10, false}}, want: []string{"download f"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			in := input(tc.synced, tc.remote, tc.local)
+			for id, ns := range tc.mounts {
+				r := in.Remote[id]
+				r.MountNS = ns
+				in.Remote[id] = r
+			}
+			in.ReadOnly = tc.readOnly
+			ops, _ := Schedule(Plan(in))
+			if got := describeAll(ops); !slices.Equal(got, tc.want) {
+				t.Errorf("plan:\n  got  %q\n  want %q", got, tc.want)
+			}
+		})
+	}
+}

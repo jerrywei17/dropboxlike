@@ -54,6 +54,9 @@ type RemoteEntry struct {
 	ContentHash []byte
 	Blocks      []Block
 	MtimeMs     int64
+	// MountNS is set on a mount point (a folder of the root namespace):
+	// the shared namespace mounted there (design.md §8.1).
+	MountNS int64
 }
 
 // Stat identifies a local file's state cheaply: inode (file index on
@@ -111,6 +114,14 @@ const schemaV2 = `
 CREATE TABLE excluded (file_id TEXT PRIMARY KEY, path TEXT NOT NULL);
 `
 
+// schemaV3 adds shared folders (design.md §8.4): mount points in the
+// Remote tree, and in the root namespace's database the namespaces this
+// client has attached (each with its own database).
+const schemaV3 = `
+ALTER TABLE remote ADD COLUMN mount_ns INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE mounts (ns_id INTEGER PRIMARY KEY, file_id TEXT NOT NULL);
+`
+
 // Open opens (creating if needed) the database at path.
 func Open(path string) (*DB, error) {
 	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)"
@@ -132,7 +143,7 @@ func (d *DB) migrate() error {
 	if err := d.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
 		return err
 	}
-	steps := []string{schema, schemaV2}
+	steps := []string{schema, schemaV2, schemaV3}
 	if v > len(steps) {
 		return fmt.Errorf("state database version %d is newer than this client", v)
 	}
@@ -231,12 +242,12 @@ func decodeBlocks(b []byte) ([]Block, error) {
 }
 
 func putRemote(x execer, e RemoteEntry) error {
-	_, err := x.Exec(`INSERT INTO remote (file_id, path, is_dir, rev, size, content_hash, blocks, mtime_ms)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	_, err := x.Exec(`INSERT INTO remote (file_id, path, is_dir, rev, size, content_hash, blocks, mtime_ms, mount_ns)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (file_id) DO UPDATE SET path = excluded.path, is_dir = excluded.is_dir, rev = excluded.rev,
 			size = excluded.size, content_hash = excluded.content_hash, blocks = excluded.blocks,
-			mtime_ms = excluded.mtime_ms`,
-		e.FileID, e.Path, e.IsDir, e.Rev, e.Size, e.ContentHash, encodeBlocks(e.Blocks), e.MtimeMs)
+			mtime_ms = excluded.mtime_ms, mount_ns = excluded.mount_ns`,
+		e.FileID, e.Path, e.IsDir, e.Rev, e.Size, e.ContentHash, encodeBlocks(e.Blocks), e.MtimeMs, e.MountNS)
 	return err
 }
 
@@ -280,7 +291,7 @@ func (d *DB) PutRemote(e RemoteEntry) error { return putRemote(d.db, e) }
 
 // Remote loads the Remote tree keyed by file_id.
 func (d *DB) Remote() (map[string]RemoteEntry, error) {
-	rows, err := d.db.Query(`SELECT file_id, path, is_dir, rev, size, content_hash, blocks, mtime_ms FROM remote`)
+	rows, err := d.db.Query(`SELECT file_id, path, is_dir, rev, size, content_hash, blocks, mtime_ms, mount_ns FROM remote`)
 	if err != nil {
 		return nil, err
 	}
@@ -289,7 +300,7 @@ func (d *DB) Remote() (map[string]RemoteEntry, error) {
 	for rows.Next() {
 		var e RemoteEntry
 		var blocks []byte
-		if err := rows.Scan(&e.FileID, &e.Path, &e.IsDir, &e.Rev, &e.Size, &e.ContentHash, &blocks, &e.MtimeMs); err != nil {
+		if err := rows.Scan(&e.FileID, &e.Path, &e.IsDir, &e.Rev, &e.Size, &e.ContentHash, &blocks, &e.MtimeMs, &e.MountNS); err != nil {
 			return nil, err
 		}
 		if e.Blocks, err = decodeBlocks(blocks); err != nil {
@@ -608,8 +619,112 @@ func (d *DB) SetControl(key, value string) error {
 	})
 }
 
+// BumpControl tells the running daemon to look at its settings again,
+// e.g. after a command changed a mounted namespace's database.
+func (d *DB) BumpControl() error { return d.tx(bumpControl) }
+
 func bumpControl(tx *sql.Tx) error {
 	_, err := tx.Exec(`INSERT INTO meta (key, value) VALUES (?, '1')
 		ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1`, KeyControlSeq)
 	return err
+}
+
+// ----------------------------------------------------------------- mounts
+
+// Mounts returns the shared namespaces attached to this sync root: ns_id
+// → file_id of the mount point in the root namespace (design.md §8.4).
+// Only the root namespace's database uses it.
+func (d *DB) Mounts() (map[int64]string, error) {
+	rows, err := d.db.Query(`SELECT ns_id, file_id FROM mounts`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]string{}
+	for rows.Next() {
+		var ns int64
+		var id string
+		if err := rows.Scan(&ns, &id); err != nil {
+			return nil, err
+		}
+		out[ns] = id
+	}
+	return out, rows.Err()
+}
+
+// SetMount records (fileID != "") or forgets an attached namespace.
+func (d *DB) SetMount(ns int64, fileID string) error {
+	if fileID == "" {
+		_, err := d.db.Exec(`DELETE FROM mounts WHERE ns_id = ?`, ns)
+		return err
+	}
+	_, err := d.db.Exec(`INSERT INTO mounts (ns_id, file_id) VALUES (?, ?)
+		ON CONFLICT (ns_id) DO UPDATE SET file_id = excluded.file_id`, ns, fileID)
+	return err
+}
+
+// TakeSubtree removes and returns the Synced entries and hash-cache
+// entries strictly under dir (a namespace path), with paths made relative
+// to dir: what a folder that became a mount point hands over to its
+// namespace's database (design.md §8.4).
+func (d *DB) TakeSubtree(dir string) ([]SyncedEntry, map[string]IndexEntry, error) {
+	synced, err := d.Synced()
+	if err != nil {
+		return nil, nil, err
+	}
+	index, err := d.Index()
+	if err != nil {
+		return nil, nil, err
+	}
+	dirLower := dbxpath.Lower(dir)
+	var outS []SyncedEntry
+	outI := map[string]IndexEntry{}
+	err = d.tx(func(tx *sql.Tx) error {
+		for id, e := range synced {
+			if dbxpath.Lower(e.Path) == dirLower || !dbxpath.IsWithin(dbxpath.Lower(e.Path), dirLower) {
+				continue
+			}
+			if _, err := tx.Exec(`DELETE FROM synced WHERE file_id = ?`, id); err != nil {
+				return err
+			}
+			e.Path = suffix(e.Path, dir)
+			outS = append(outS, e)
+		}
+		for k, e := range index {
+			if k == dirLower || !dbxpath.IsWithin(k, dirLower) {
+				continue
+			}
+			if _, err := tx.Exec(`DELETE FROM local_index WHERE path_lower = ?`, k); err != nil {
+				return err
+			}
+			outI[suffix(k, dirLower)] = e
+		}
+		return nil
+	})
+	return outS, outI, err
+}
+
+// PutSyncedAll records many Synced entries at once.
+func (d *DB) PutSyncedAll(entries []SyncedEntry) error {
+	return d.tx(func(tx *sql.Tx) error {
+		for _, e := range entries {
+			if err := putSynced(tx, e); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// ResetLocal forgets the Synced tree and the hash cache, so the next
+// round compares both sides afresh: everything looks new on both sides,
+// which never deletes anything (design.md §8.4).
+func (d *DB) ResetLocal() error {
+	return d.tx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DELETE FROM synced`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`DELETE FROM local_index`)
+		return err
+	})
 }

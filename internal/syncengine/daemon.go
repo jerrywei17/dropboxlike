@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
+	"slices"
 	"time"
 
 	"dropboxlike/internal/clientapi"
@@ -37,6 +39,15 @@ func (w Waker) Wake() {
 // round that did work, saw busy files or failed (with backoff).
 // report, if set, is called after every round.
 func (e *Engine) Run(ctx context.Context, wake Waker, report func(Result, error)) error {
+	return run(ctx, e.Cycle, e.Log, wake, report)
+}
+
+// Run is Engine.Run over every synced namespace.
+func (s *Syncer) Run(ctx context.Context, wake Waker, report func(Result, error)) error {
+	return run(ctx, s.Cycle, s.Log, wake, report)
+}
+
+func run(ctx context.Context, cycle func(context.Context) (Result, error), log *slog.Logger, wake Waker, report func(Result, error)) error {
 	backoff := time.Second
 	timer := time.NewTimer(0)
 	defer timer.Stop()
@@ -47,7 +58,7 @@ func (e *Engine) Run(ctx context.Context, wake Waker, report func(Result, error)
 		case <-wake:
 		case <-timer.C:
 		}
-		res, err := e.Cycle(ctx)
+		res, err := cycle(ctx)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -59,7 +70,7 @@ func (e *Engine) Run(ctx context.Context, wake Waker, report func(Result, error)
 		case errors.Is(err, ErrRootGone):
 			return err
 		case err != nil:
-			e.Log.Warn("sync round failed", "err", errText(err), "retry_in", backoff)
+			log.Warn("sync round failed", "err", errText(err), "retry_in", backoff)
 			next, backoff = backoff, min(backoff*2, maxBackoff)
 		case res.Done > 0:
 			next, backoff = 0, time.Second // there may be follow-up work
@@ -81,24 +92,36 @@ func (e *Engine) Run(ctx context.Context, wake Waker, report func(Result, error)
 }
 
 // FollowNotifications wakes the engine when the server reports a newer seq
-// than the local cursor, and every PollInterval while the notification
-// connection is down (design.md §6.1). It returns when ctx is done.
-func FollowNotifications(ctx context.Context, sess *clientapi.Session, db *localdb.DB, ns int64, wake Waker, log *slog.Logger) {
+// than the local cursor of a namespace, and every PollInterval while the
+// notification connection is down (design.md §6.1). cursors returns the
+// namespaces being synced with their cursors; when that set changes, the
+// connection is reopened to subscribe to the new set (§8.4). It returns
+// when ctx is done.
+func FollowNotifications(ctx context.Context, sess *clientapi.Session, cursors func() map[int64]int64, wake Waker, log *slog.Logger) {
 	onlineCh := make(chan bool, 1)
-	go sess.Notifications(ctx, []int64{ns}, log, func(nsID, seq int64) {
-		if cur, _, err := db.GetInt(localdb.KeyCursor); err != nil || seq > cur {
-			wake.Wake()
-		}
-	}, func(on bool) {
-		select {
-		case <-onlineCh:
-		default:
-		}
-		onlineCh <- on
-	})
+	connect := func(ids []int64) context.CancelFunc {
+		cctx, cancel := context.WithCancel(ctx)
+		go sess.Notifications(cctx, ids, log, func(nsID, seq int64) {
+			if cur, ok := cursors()[nsID]; ok && seq > cur {
+				wake.Wake()
+			}
+		}, func(on bool) {
+			select {
+			case <-onlineCh:
+			default:
+			}
+			onlineCh <- on
+		})
+		return cancel
+	}
+	ids := slices.Sorted(maps.Keys(cursors()))
+	stop := connect(ids)
+	defer func() { stop() }()
 	online := false
 	poll := time.NewTicker(PollInterval)
 	defer poll.Stop()
+	check := time.NewTicker(ControlPoll)
+	defer check.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -112,6 +135,12 @@ func FollowNotifications(ctx context.Context, sess *clientapi.Session, db *local
 		case <-poll.C:
 			if !online {
 				wake.Wake()
+			}
+		case <-check.C:
+			if now := slices.Sorted(maps.Keys(cursors())); !slices.Equal(now, ids) {
+				log.Debug("synced namespaces changed, resubscribing", "namespaces", len(now))
+				stop()
+				ids, stop = now, connect(now)
 			}
 		}
 	}
