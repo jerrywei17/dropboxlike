@@ -1,0 +1,52 @@
+# Alert rules (design.md §11.3, §11.4). Prometheus rule-file format; on GKE
+# the same groups go into a Managed Prometheus Rules resource (M6).
+groups:
+  - name: dbx-sync
+    rules:
+      - alert: DbxPropagationSlow
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(dbx_change_propagation_seconds_bucket[5m]))) > 5
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "P95 change propagation above 5 s"
+          description: "Other devices see commits {{ $value | humanizeDuration }} late (P95, last 5 minutes)."
+
+      - alert: DbxAPIErrorRateHigh
+        expr: |
+          sum(rate(dbx_rpc_requests_total{code=~"Internal|Unknown|Unavailable|DataLoss|DeadlineExceeded"}[5m]))
+            / clamp_min(sum(rate(dbx_rpc_requests_total[5m])), 1e-9) > 0.01
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "API error rate above 1%"
+
+  - name: dbx-storage
+    rules:
+      # Highest priority: a committed block's object is gone (data loss).
+      - alert: DbxBlocksMissing
+        expr: dbx_reconcile_missing_blocks > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "Reconcile found {{ $value }} committed blocks without an object"
+          description: "Committed file content is missing from object storage. The worker logs name user_id and hash."
+
+      - alert: DbxRefcountDrift
+        expr: increase(dbx_gc_refcount_drift_total[1d]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "GC found referenced blocks with a zero refcount"
+          description: "They were repaired, not deleted; refcount bookkeeping has a bug."
+
+      - alert: DbxWorkerStale
+        expr: |
+          time() - dbx_worker_last_success_timestamp_seconds{job=~"versions|gc"} > 2 * 86400
+        labels: { severity: warning }
+        annotations:
+          summary: "Worker job {{ $labels.job }} has not succeeded for 2 days"
+
+      - alert: DbxReconcileStale
+        expr: time() - dbx_worker_last_success_timestamp_seconds{job="reconcile"} > 8 * 86400
+        labels: { severity: warning }
+        annotations:
+          summary: "Block reconcile has not succeeded for 8 days"

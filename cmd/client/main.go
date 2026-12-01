@@ -12,7 +12,8 @@
 //	client [--config-dir DIR] trash [REMOTE_DIR] | undelete [--to PATH] REMOTE_PATH
 //	client [--config-dir DIR] share REMOTE_DIR | shares | members SHARED_DIR
 //	client [--config-dir DIR] invite [--role R] SHARED_DIR EMAIL | remove-member SHARED_DIR EMAIL
-//	client [--config-dir DIR] leave SHARED_DIR | mount NS_ID [REMOTE_PATH]
+//	client [--config-dir DIR] leave SHARED_DIR | mount NS_ID [REMOTE_PATH] | unshare SHARED_DIR
+//	client [--config-dir DIR] account | devices | revoke-device DEVICE_ID | logout
 //	client [--config-dir DIR] upload LOCAL_DIR [REMOTE_DIR]
 //	client [--config-dir DIR] download REMOTE_DIR LOCAL_DIR
 //	client [--config-dir DIR] ls [-r] [REMOTE_PATH]
@@ -57,6 +58,10 @@ commands:
   register --email E [--server HOST:PORT] [--tls]
   login --email E [--server HOST:PORT] [--tls] [--notify URL] [--device-name NAME]
   whoami
+  account                             email, quota and usage
+  devices                             list your devices
+  revoke-device DEVICE_ID             sign another device out
+  logout                              sign this device out
   sync [--once] LOCAL_DIR             keep LOCAL_DIR in sync with your files
                                       (--once: until settled, then exit)
   status                              sync state of this config directory
@@ -78,6 +83,8 @@ commands:
   remove-member SHARED_DIR EMAIL      remove a member (owner only)
   leave SHARED_DIR                    leave a shared folder
   mount NS_ID [REMOTE_PATH]           mount a shared folder again
+  unshare SHARED_DIR                  stop sharing (owner): members are removed,
+                                      the contents stay in your files
   upload LOCAL_DIR [REMOTE_DIR]       push a folder (default REMOTE_DIR: /)
   download REMOTE_DIR LOCAL_DIR       fetch a folder
   ls [-r] [REMOTE_PATH]
@@ -129,6 +136,16 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return a.register(ctx, rest)
 	case "login":
 		return a.login(ctx, rest)
+	case "account":
+		return a.account(ctx, rest)
+	case "devices":
+		return a.devices(ctx, rest)
+	case "revoke-device":
+		return a.revokeDevice(ctx, rest)
+	case "logout":
+		return a.logout(ctx, rest)
+	case "unshare":
+		return a.unshare(ctx, rest)
 	case "whoami":
 		return a.whoami(rest)
 	case "sync":

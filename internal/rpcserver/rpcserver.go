@@ -15,11 +15,14 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 
+	"dropboxlike/internal/access"
 	"dropboxlike/internal/auth"
 	"dropboxlike/internal/blobstore"
 	"dropboxlike/internal/blockstore"
 	"dropboxlike/internal/metadata"
+	"dropboxlike/internal/metrics"
 	dbxv1 "dropboxlike/proto/dbx/v1"
 )
 
@@ -32,15 +35,24 @@ type API struct {
 	DefaultQuota int64
 	// Notify is told about every committed write; nil disables it.
 	Notify metadata.Notifier
+	// Redis caches roles and carries device revocations; nil disables
+	// both (roles are read from PostgreSQL, revocations reach other
+	// instances through their periodic reload).
+	Redis *redis.Client
+	// Revocations is this instance's set of revoked devices; the signer
+	// must already check it (auth.Signer.CheckRevocations). May be nil.
+	Revocations *auth.Revocations
 }
 
-// NewAPI returns a gRPC server with AuthService, MetadataService,
-// SharingService and BlockService registered.
+// NewAPI returns a gRPC server with AuthService, AccountService,
+// MetadataService, SharingService and BlockService registered.
 func NewAPI(a API) *grpc.Server {
 	srv := New(a.Log, a.Signer)
-	blocks := &blockstore.Service{DB: a.DB, Blobs: a.Blobs, Log: a.Log}
+	roles := &access.Roles{DB: a.DB, Redis: a.Redis, Log: a.Log}
+	blocks := &blockstore.Service{DB: a.DB, Blobs: a.Blobs, Log: a.Log, Roles: roles}
 	dbxv1.RegisterAuthServiceServer(srv, &auth.Service{DB: a.DB, Signer: a.Signer, Log: a.Log, DefaultQuota: a.DefaultQuota})
-	meta := &metadata.Service{DB: a.DB, Blocks: blocks, Log: a.Log, Notify: a.Notify}
+	dbxv1.RegisterAccountServiceServer(srv, &auth.AccountService{DB: a.DB, Log: a.Log, Redis: a.Redis, Local: a.Revocations})
+	meta := &metadata.Service{DB: a.DB, Blocks: blocks, Log: a.Log, Notify: a.Notify, Roles: roles}
 	dbxv1.RegisterMetadataServiceServer(srv, meta)
 	dbxv1.RegisterSharingServiceServer(srv, &metadata.SharingService{M: meta})
 	dbxv1.RegisterBlockServiceServer(srv, blocks)
@@ -86,7 +98,10 @@ func Task(log *slog.Logger, srv *grpc.Server, ln net.Listener, timeout time.Dura
 
 func logRPC(ctx context.Context, log *slog.Logger, method string, start time.Time, err error) {
 	code := status.Code(err)
-	attrs := []any{"method", method, "code", code.String(), "duration_ms", time.Since(start).Milliseconds()}
+	elapsed := time.Since(start)
+	metrics.RPCRequests.WithLabelValues(method, code.String()).Inc()
+	metrics.RPCDuration.WithLabelValues(method).Observe(elapsed.Seconds())
+	attrs := []any{"method", method, "code", code.String(), "duration_ms", elapsed.Milliseconds()}
 	if p, ok := auth.FromContext(ctx); ok {
 		attrs = append(attrs, "user_id", p.UserID)
 	}

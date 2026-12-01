@@ -63,6 +63,16 @@ func LoadCredentials(dir string) (*Credentials, error) {
 	return &c, nil
 }
 
+// DeleteCredentials removes the stored credentials (logout). Missing
+// credentials are not an error.
+func DeleteCredentials(dir string) error {
+	err := os.Remove(filepath.Join(dir, credentialsFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
 // SaveCredentials writes credentials to dir atomically, readable only by
 // the current user.
 func SaveCredentials(dir string, c *Credentials) error {

@@ -95,6 +95,15 @@ type Service struct {
 	DB    *pgxpool.Pool
 	Blobs blobstore.BlobStore
 	Log   *slog.Logger
+	// Roles caches namespace roles; nil reads PostgreSQL every time.
+	Roles *access.Roles
+}
+
+func (s *Service) checkRole(ctx context.Context, userID, nsID int64, write bool) (access.Role, error) {
+	if s.Roles != nil {
+		return s.Roles.Check(ctx, userID, nsID, write)
+	}
+	return access.Check(ctx, s.DB, userID, nsID, write)
 }
 
 // Missing returns the blocks of refs that userID does not have yet. Blocks
@@ -109,29 +118,35 @@ func (s *Service) Missing(ctx context.Context, userID int64, refs []Ref) ([]Ref,
 		hashes[i] = r.Hash
 	}
 	known := make(map[string]int64, len(refs))
-	rows, err := s.DB.Query(ctx, `SELECT hash, size FROM blocks WHERE user_id = $1 AND hash = ANY($2)`, userID, hashes)
+	atRisk := map[string]bool{}
+	rows, err := s.DB.Query(ctx, `SELECT hash, size, `+atRiskExpr+` FROM blocks WHERE user_id = $1 AND hash = ANY($2)`, userID, hashes)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var h []byte
 		var size int64
-		if err := rows.Scan(&h, &size); err != nil {
+		var risk bool
+		if err := rows.Scan(&h, &size, &risk); err != nil {
 			return nil, err
 		}
 		known[string(h)] = size
+		atRisk[string(h)] = risk
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 
+	// Rows GC may be deleting are checked like unknown ones: if a GC run
+	// died after deleting the object, the row is still there.
 	var unknown []Ref
 	for _, r := range refs {
 		size, ok := known[string(r.Hash)]
-		if !ok {
-			unknown = append(unknown, r)
-		} else if size != r.Size {
+		if ok && size != r.Size {
 			return nil, status.Error(codes.InvalidArgument, "block size does not match the stored block")
+		}
+		if !ok || atRisk[string(r.Hash)] {
+			unknown = append(unknown, r)
 		}
 	}
 
@@ -166,8 +181,8 @@ func (s *Service) Missing(ctx context.Context, userID int64, refs []Ref) ([]Ref,
 			continue
 		}
 		batch.Queue(`
-			INSERT INTO blocks (user_id, hash, size, stored_size, state)
-			VALUES ($1, $2, $3, $3, 'pending') ON CONFLICT DO NOTHING`, userID, r.Hash, r.Size)
+			INSERT INTO blocks (user_id, hash, size, stored_size, state, zero_since)
+			VALUES ($1, $2, $3, $3, 'pending', now()) ON CONFLICT DO NOTHING`, userID, r.Hash, r.Size)
 	}
 	if batch.Len() > 0 {
 		if err := s.DB.SendBatch(ctx, batch).Close(); err != nil {
@@ -175,6 +190,56 @@ func (s *Service) Missing(ctx context.Context, userID int64, refs []Ref) ([]Ref,
 		}
 	}
 	return missing, nil
+}
+
+// atRiskExpr is true for blocks rows that GC may delete soon (design.md
+// §10.3): unreferenced candidates, and pending blocks close to the end of
+// their grace period. The hour of margin covers clock skew with the worker.
+const atRiskExpr = `(state = 'gc_candidate' OR (state = 'pending' AND zero_since < now() - interval '23 hours'))`
+
+// ErrBlocksGone is returned by VerifyAtRisk when a block's object is gone.
+var ErrBlocksGone = errors.New("blockstore: blocks disappeared before commit")
+
+// VerifyAtRisk locks the at-risk blocks rows among hashes (GC deletes an
+// object while holding its row lock) and checks their objects still exist.
+// Call it in the commit transaction before referencing the blocks, so a
+// commit never references a block whose object a GC run deleted, even one
+// that died before deleting the row.
+func (s *Service) VerifyAtRisk(ctx context.Context, tx pgx.Tx, userID int64, hashes [][]byte) error {
+	if len(hashes) == 0 {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT hash, size FROM blocks
+		WHERE user_id = $1 AND hash = ANY($2) AND `+atRiskExpr+`
+		ORDER BY hash
+		FOR UPDATE`, userID, hashes)
+	if err != nil {
+		return err
+	}
+	type row struct {
+		hash []byte
+		size int64
+	}
+	risky, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (row, error) {
+		var x row
+		return x, r.Scan(&x.hash, &x.size)
+	})
+	if err != nil {
+		return err
+	}
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(statParallel)
+	for _, x := range risky {
+		g.Go(func() error {
+			info, err := s.Blobs.Stat(gctx, Key(userID, x.hash))
+			if errors.Is(err, blobstore.ErrNotFound) || err == nil && info.Size != x.size {
+				return ErrBlocksGone
+			}
+			return err
+		})
+	}
+	return g.Wait()
 }
 
 // PresignUploads signs PUT requests for up to MaxURLsPerCall blocks.
@@ -217,7 +282,7 @@ func (s *Service) GetBlockURLs(ctx context.Context, req *dbxv1.GetBlockURLsReque
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "invalid file_id")
 	}
-	if _, err := access.Check(ctx, s.DB, p.UserID, req.GetNsId(), false); err != nil {
+	if _, err := s.checkRole(ctx, p.UserID, req.GetNsId(), false); err != nil {
 		return nil, err
 	}
 

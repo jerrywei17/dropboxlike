@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"google.golang.org/grpc"
@@ -53,6 +54,9 @@ func (s *Signer) authenticate(ctx context.Context, method string) (context.Conte
 		return nil, status.Error(codes.Unauthenticated, "missing bearer token")
 	}
 	p, err := s.Verify(token)
+	if errors.Is(err, ErrRevoked) {
+		return nil, status.Error(codes.Unauthenticated, "device has been signed out; log in again")
+	}
 	if err != nil {
 		return nil, status.Error(codes.Unauthenticated, "invalid or expired access token")
 	}

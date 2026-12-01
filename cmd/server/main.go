@@ -3,7 +3,7 @@
 //
 //	server api
 //	server notify
-//	server worker gc|versions|all
+//	server worker versions|gc|reconcile|all [--once]
 //	server migrate up|down|status|version
 package main
 
@@ -20,8 +20,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
+	"dropboxlike/internal/access"
 	"dropboxlike/internal/auth"
 	"dropboxlike/internal/blobstore"
 	"dropboxlike/internal/blobstore/s3"
@@ -29,9 +31,11 @@ import (
 	"dropboxlike/internal/database"
 	"dropboxlike/internal/lifecycle"
 	"dropboxlike/internal/logging"
+	"dropboxlike/internal/metrics"
 	"dropboxlike/internal/notify"
 	"dropboxlike/internal/notify/wire"
 	"dropboxlike/internal/rpcserver"
+	"dropboxlike/internal/worker"
 )
 
 // version is set at build time with -ldflags "-X main.version=<sha>".
@@ -40,9 +44,10 @@ var version = "dev"
 const usage = `usage: server <command> [args]
 
 commands:
-  api                         gRPC API (Auth, Metadata, Block); REST gateway in M5
+  api                         gRPC API (Auth, Account, Metadata, Sharing, Block)
   notify                      WebSocket change notifications
-  worker gc|versions|all      background jobs
+  worker versions|gc|reconcile|all [--once]
+                              background jobs; loops unless --once
   migrate up|down|status|version
                               database migrations
   version                     print the build version
@@ -101,10 +106,11 @@ func run(args []string, stdout, stderr io.Writer) error {
 	case "notify":
 		return runNotify(ctx, log, cfg)
 	case "worker":
-		if len(rest) != 1 {
-			return usageError{"worker needs exactly one job: gc, versions or all"}
+		once := len(rest) == 2 && rest[1] == "--once"
+		if len(rest) != 1 && !once {
+			return usageError{"worker needs one job (versions, gc, reconcile or all) and optionally --once"}
 		}
-		return runWorker(ctx, log, cfg, rest[0])
+		return runWorker(ctx, log, cfg, rest[0], once)
 	case "migrate":
 		if len(rest) != 1 {
 			return usageError{"migrate needs exactly one of: up, down, status, version"}
@@ -142,19 +148,36 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg *config.Config) error {
 	health.AddCheck("postgres", pool.Ping)
 	health.AddCheck("redis", func(ctx context.Context) error { return rdb.Ping(ctx).Err() })
 
+	revoked, err := loadRevocations(ctx, pool, signer)
+	if err != nil {
+		return err
+	}
 	grpcSrv := rpcserver.NewAPI(rpcserver.API{
 		Log: log, DB: pool, Blobs: blobs, Signer: signer, DefaultQuota: cfg.DefaultQuotaBytes,
-		Notify: &notify.Publisher{Redis: rdb, Log: log},
+		Notify: &notify.Publisher{Redis: rdb, Log: log}, Redis: rdb, Revocations: revoked,
 	})
 	ln, err := net.Listen("tcp", cfg.GRPCAddr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.GRPCAddr, err)
 	}
 
-	// The REST gateway for the web client is added in M5.
+	// The REST gateway for the web client is added in M5b.
 	s := server(log, cfg, http.NewServeMux(), health)
-	s.Tasks = append(s.Tasks, rpcserver.Task(log, grpcSrv, ln, cfg.ShutdownTimeout))
+	s.Tasks = append(s.Tasks,
+		rpcserver.Task(log, grpcSrv, ln, cfg.ShutdownTimeout),
+		func(ctx context.Context) error { return revoked.Run(ctx, pool, rdb, log) })
 	return s.Run(ctx)
+}
+
+// loadRevocations makes signer reject devices revoked within the access
+// token lifetime (design.md §9.1); run the result to keep it current.
+func loadRevocations(ctx context.Context, pool *pgxpool.Pool, signer *auth.Signer) (*auth.Revocations, error) {
+	r := auth.NewRevocations()
+	if err := r.Load(ctx, pool); err != nil {
+		return nil, fmt.Errorf("load revoked devices: %w", err)
+	}
+	signer.CheckRevocations(r)
+	return r, nil
 }
 
 // runNotify serves the change-notification WebSocket (design.md §6.1). It
@@ -182,21 +205,27 @@ func runNotify(ctx context.Context, log *slog.Logger, cfg *config.Config) error 
 	health.AddCheck("postgres", pool.Ping)
 	health.AddCheck("redis", func(ctx context.Context) error { return rdb.Ping(ctx).Err() })
 
+	revoked, err := loadRevocations(ctx, pool, signer)
+	if err != nil {
+		return err
+	}
 	hub := notify.NewHub(rdb, pool, signer, log)
+	hub.Roles = &access.Roles{DB: pool, Redis: rdb, Log: log}
+	revoked.OnRevoke = hub.KickDevice
 	mux := http.NewServeMux()
 	mux.Handle("GET "+wire.Path, hub)
 	s := server(log, cfg, mux, health)
-	s.Tasks = append(s.Tasks, hub.Run)
+	s.Tasks = append(s.Tasks, hub.Run, func(ctx context.Context) error { return revoked.Run(ctx, pool, rdb, log) })
 	return s.Run(ctx)
 }
 
-func runWorker(ctx context.Context, log *slog.Logger, cfg *config.Config, job string) error {
+func runWorker(ctx context.Context, log *slog.Logger, cfg *config.Config, job string, once bool) error {
 	var jobs []string
 	switch job {
-	case "gc", "versions":
+	case worker.JobVersions, worker.JobGC, worker.JobReconcile:
 		jobs = []string{job}
 	case "all":
-		jobs = []string{"gc", "versions"}
+		jobs = []string{worker.JobVersions, worker.JobGC, worker.JobReconcile}
 	default:
 		return usageError{fmt.Sprintf("unknown worker job %q", job)}
 	}
@@ -208,21 +237,29 @@ func runWorker(ctx context.Context, log *slog.Logger, cfg *config.Config, job st
 		return err
 	}
 	defer pool.Close()
-	if _, err := openBlobStore(cfg); err != nil {
+	blobs, err := openBlobStore(cfg)
+	if err != nil {
 		return err
+	}
+	w := &worker.Worker{DB: pool, Blobs: blobs, Log: log}
+
+	if once {
+		for _, name := range jobs {
+			start := time.Now()
+			stats, err := w.Run(ctx, name)
+			if err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+			log.Info("worker job done", "job", name, "duration_ms", time.Since(start).Milliseconds(), "stats", stats)
+		}
+		return nil
 	}
 
 	health := lifecycle.NewHealth(2 * time.Second)
 	health.AddCheck("postgres", pool.Ping)
-
 	s := server(log, cfg, http.NewServeMux(), health)
 	for _, name := range jobs {
-		s.Tasks = append(s.Tasks, func(ctx context.Context) error {
-			// Block GC and version cleanup are implemented in M5.
-			log.Info("worker job not implemented yet, idling", "job", name)
-			<-ctx.Done()
-			return nil
-		})
+		s.Tasks = append(s.Tasks, func(ctx context.Context) error { return w.Loop(ctx, name, worker.Intervals[name]) })
 	}
 	return s.Run(ctx)
 }
@@ -240,6 +277,7 @@ func runMigrate(ctx context.Context, log *slog.Logger, cfg *config.Config, comma
 }
 
 func server(log *slog.Logger, cfg *config.Config, mux *http.ServeMux, health *lifecycle.Health) *lifecycle.Server {
+	metrics.Register(mux)
 	return &lifecycle.Server{
 		Log:      log,
 		Addr:     cfg.HTTPAddr,

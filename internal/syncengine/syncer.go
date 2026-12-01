@@ -170,7 +170,16 @@ func (s *Syncer) Cycle(ctx context.Context) (Result, error) {
 
 	for _, ns := range s.Namespaces()[1:] {
 		m := s.mounts[ns]
-		if r, ok := remote[m.fileID]; ok && r.MountNS == ns {
+		r, ok := remote[m.fileID]
+		if ok && r.MountNS == ns {
+			continue
+		}
+		if ok && r.MountNS == 0 && r.IsDir {
+			// The same entry is a plain folder now: the owner unshared and
+			// the contents are back in the root namespace.
+			if err := s.handBack(ns, m, synced); err != nil {
+				return total, err
+			}
 			continue
 		}
 		if err := s.detach(ns, m, synced); err != nil {
@@ -314,6 +323,11 @@ func (s *Syncer) detach(ns int64, m *mounted, rootSynced map[string]localdb.Sync
 			return err
 		}
 	}
+	return s.forget(ns, m)
+}
+
+// forget drops a namespace's engine and state database.
+func (s *Syncer) forget(ns int64, m *mounted) error {
 	if err := s.DB.SetMount(ns, ""); err != nil {
 		return err
 	}
@@ -330,6 +344,49 @@ func (s *Syncer) detach(ns int64, m *mounted, rootSynced map[string]localdb.Sync
 		}
 	}
 	return nil
+}
+
+// handBack ends a namespace whose contents moved back into the root
+// namespace with their file_ids (Unshare, design.md §8.1): its Synced
+// tree and hash cache move into the root's state under the folder's
+// path, the reverse of attach, so nothing local is deleted or
+// transferred again. Entries the root namespace does not have (yet) are
+// left out and simply compared afresh.
+func (s *Syncer) handBack(ns int64, m *mounted, rootSynced map[string]localdb.SyncedEntry) error {
+	if st, ok := rootSynced[m.fileID]; ok {
+		entries, err := m.db.Synced()
+		if err != nil {
+			return err
+		}
+		index, err := m.db.Index()
+		if err != nil {
+			return err
+		}
+		remote, err := s.DB.Remote()
+		if err != nil {
+			return err
+		}
+		var keep []localdb.SyncedEntry
+		for id, e := range entries {
+			if _, ok := remote[id]; ok {
+				e.Path = st.Path + e.Path
+				keep = append(keep, e)
+			}
+		}
+		prefix := dbxpath.Lower(st.Path)
+		moved := make(map[string]localdb.IndexEntry, len(index))
+		for k, e := range index {
+			moved[prefix+k] = e
+		}
+		if err := s.DB.PutSyncedAll(keep); err != nil {
+			return err
+		}
+		if err := s.DB.UpdateIndex(moved, nil); err != nil {
+			return err
+		}
+		s.Log.Info("shared folder unshared; state handed back", "ns_id", ns, "file_id", m.fileID, "handed_back", len(keep))
+	}
+	return s.forget(ns, m)
 }
 
 // removeLocalCopies deletes the files under Root whose content is what

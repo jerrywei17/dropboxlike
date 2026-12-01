@@ -23,6 +23,10 @@ service SharingService {
   rpc RemoveMember(RemoveMemberRequest) returns (RemoveMemberResponse);
   // Mount mounts a namespace the caller belongs to but has no mount of.
   rpc Mount(MountRequest) returns (MountResponse);
+  // Unshare ends sharing: every other member is removed and the contents,
+  // trash included, move back into the owner's root namespace with their
+  // file_ids. Owner only (design.md §8.1).
+  rpc Unshare(UnshareRequest) returns (UnshareResponse);
 }
 
 message ShareFolderRequest {
@@ -107,4 +111,20 @@ message MountRequest {
 message MountResponse {
   string file_id = 1;
   string path = 2;
+}
+
+message UnshareRequest {
+  int64 ns_id = 1;
+}
+
+message UnshareResponse {
+  // The folder of the owner's root namespace that now holds the contents:
+  // the owner's mount point turned back into a folder, or a new folder if
+  // the owner had no mount.
+  string path = 1;
+  string file_id = 2;
+  // Live entries moved into the owner's root namespace.
+  int32 moved = 3;
+  // Members removed, the owner not counted.
+  int32 members_removed = 4;
 }

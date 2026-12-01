@@ -32,9 +32,18 @@ type claims struct {
 
 // Signer issues and verifies access tokens (JWT, HS256).
 type Signer struct {
-	key []byte
-	now func() time.Time
+	key     []byte
+	now     func() time.Time
+	revoked *Revocations
 }
+
+// CheckRevocations makes Verify reject tokens of devices in r, so a
+// revoked device is shut out before its tokens expire (design.md §9.1).
+// Call it before serving.
+func (s *Signer) CheckRevocations(r *Revocations) { s.revoked = r }
+
+// ErrRevoked is returned by Verify for a token of a revoked device.
+var ErrRevoked = errors.New("auth: device revoked")
 
 // MinKeyLen is the shortest accepted DBX_JWT_SIGNING_KEY.
 const MinKeyLen = 16
@@ -76,6 +85,9 @@ func (s *Signer) VerifyExpiry(token string) (Principal, time.Time, error) {
 	p, c, err := s.verify(token)
 	if err != nil {
 		return Principal{}, time.Time{}, err
+	}
+	if s.revoked.Revoked(p.DeviceID) {
+		return Principal{}, time.Time{}, ErrRevoked
 	}
 	return p, c.ExpiresAt.Time, nil
 }

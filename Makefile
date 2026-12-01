@@ -7,7 +7,7 @@ VERSION ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 # Load .env into the environment of host-run commands.
 WITH_ENV := set -a && source ./.env && set +a &&
 
-.PHONY: help deps up down clean logs ps migrate run-api run-notify run-worker \
+.PHONY: help deps up down clean logs ps migrate run-api run-notify run-worker build-admin admin \
         build build-client image test test-integration vet fmt fmt-check proto proto-tools
 
 help: ## List targets
@@ -53,6 +53,12 @@ build: ## Build the server binary into bin/
 
 build-client: ## Build the desktop client into bin/
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-X main.version=$(VERSION)" -o bin/client ./cmd/client
+
+build-admin: ## Build the operators' CLI into bin/
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-X main.version=$(VERSION)" -o bin/admin ./cmd/admin
+
+admin: .env ## Run the admin CLI on the host, e.g. make admin ARGS="user show a@example.com"
+	$(WITH_ENV) $(GO) run ./cmd/admin $(ARGS)
 
 image: ## Build the server container image
 	docker build --build-arg VERSION=$(VERSION) -t dropboxlike-server:$(VERSION) .

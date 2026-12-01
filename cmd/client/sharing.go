@@ -258,6 +258,28 @@ func (a *app) removeMember(ctx context.Context, args []string, leave bool) error
 	return nil
 }
 
+func (a *app) unshare(ctx context.Context, args []string) error {
+	if len(args) != 1 {
+		return usageError("unshare: want SHARED_DIR")
+	}
+	s, err := a.connect(ctx)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	m, err := s.sharedFolder(args[0])
+	if err != nil {
+		return err
+	}
+	resp, err := s.sharing.Unshare(ctx, &dbxv1.UnshareRequest{NsId: m.ns})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(a.stdout, "%s is no longer shared: %d member(s) removed, contents are in %s\n",
+		args[0], resp.GetMembersRemoved(), resp.GetPath())
+	return nil
+}
+
 func (a *app) mount(ctx context.Context, args []string) error {
 	if len(args) < 1 || len(args) > 2 {
 		return usageError("mount: want NS_ID [REMOTE_PATH]")

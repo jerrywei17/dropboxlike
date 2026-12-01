@@ -18,11 +18,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 
+	"dropboxlike/internal/access"
 	"dropboxlike/internal/auth"
+	"dropboxlike/internal/blobstore"
 	"dropboxlike/internal/blobstore/s3"
 	"dropboxlike/internal/clientapi"
 	"dropboxlike/internal/metadata"
@@ -38,7 +41,11 @@ type env struct {
 	t         *testing.T
 	addr      string
 	db        *pgxpool.Pool
-	notifyURL string // set by newEnvWithNotify
+	blobs     blobstore.BlobStore // keys under a prefix of this test's own
+	notifyURL string              // set by newEnvWithNotify
+	signer    *auth.Signer
+	revoked   *auth.Revocations
+	redis     *redis.Client // set by newEnvWithNotify
 }
 
 func newEnv(t *testing.T) *env { return startEnv(t, false) }
@@ -53,7 +60,7 @@ func startEnv(t *testing.T, withNotify bool) *env {
 		t.Skip("set DBX_TEST_S3=1 and DBX_BLOB_* to run against MinIO")
 	}
 	db := pgtest.New(t)
-	blobs, err := s3.New(s3.Config{
+	store, err := s3.New(s3.Config{
 		Endpoint:       os.Getenv("DBX_BLOB_ENDPOINT"),
 		PublicEndpoint: os.Getenv("DBX_BLOB_PUBLIC_ENDPOINT"),
 		Region:         "us-east-1",
@@ -64,16 +71,23 @@ func startEnv(t *testing.T, withNotify bool) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Tests share the development bucket, and their user ids repeat:
+	// keep every test's objects apart, so GC and reconcile in one test
+	// never touch another's (or the developer's) blocks.
+	blobs := blobstore.Prefixed(store, "e2e/"+uuid.NewString()+"/")
 	signer, err := auth.NewSigner("e2e-signing-key-0123456789")
 	if err != nil {
 		t.Fatal(err)
 	}
+	revoked := auth.NewRevocations()
+	signer.CheckRevocations(revoked)
 	log := slog.New(slog.DiscardHandler)
 	if testing.Verbose() {
 		log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
 	var pub metadata.Notifier
 	var notifyURL string
+	var rdb *redis.Client
 	if withNotify {
 		url := os.Getenv("DBX_REDIS_URL")
 		if url == "" {
@@ -83,20 +97,24 @@ func startEnv(t *testing.T, withNotify bool) *env {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rdb := redis.NewClient(opts)
+		rdb = redis.NewClient(opts)
 		t.Cleanup(func() { rdb.Close() })
 		pub = &notify.Publisher{Redis: rdb, Log: log}
 		hub := notify.NewHub(rdb, db, signer, log)
+		hub.Roles = &access.Roles{DB: db, Redis: rdb, Log: log}
+		revoked.OnRevoke = hub.KickDevice
 		hctx, stop := context.WithCancel(context.Background())
-		hubDone := make(chan struct{})
-		go func() { _ = hub.Run(hctx); close(hubDone) }()
+		hubDone := make(chan struct{}, 2)
+		go func() { _ = hub.Run(hctx); hubDone <- struct{}{} }()
+		go func() { _ = revoked.Run(hctx, db, rdb, log); hubDone <- struct{}{} }()
 		mux := http.NewServeMux()
 		mux.Handle("GET "+wire.Path, hub)
 		hs := httptest.NewServer(mux)
-		t.Cleanup(func() { stop(); <-hubDone; hs.Close() })
+		t.Cleanup(func() { stop(); <-hubDone; <-hubDone; hs.Close() })
 		notifyURL = "ws" + strings.TrimPrefix(hs.URL, "http")
 	}
-	srv := rpcserver.NewAPI(rpcserver.API{Log: log, DB: db, Blobs: blobs, Signer: signer, DefaultQuota: 1 << 40, Notify: pub})
+	srv := rpcserver.NewAPI(rpcserver.API{Log: log, DB: db, Blobs: blobs, Signer: signer, DefaultQuota: 1 << 40, Notify: pub,
+		Redis: rdb, Revocations: revoked})
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -110,7 +128,8 @@ func startEnv(t *testing.T, withNotify bool) *env {
 			t.Errorf("grpc server: %v", err)
 		}
 	})
-	return &env{t: t, addr: ln.Addr().String(), db: db, notifyURL: notifyURL}
+	return &env{t: t, addr: ln.Addr().String(), db: db, blobs: blobs, notifyURL: notifyURL,
+		signer: signer, revoked: revoked, redis: rdb}
 }
 
 func ctx(t *testing.T) context.Context {

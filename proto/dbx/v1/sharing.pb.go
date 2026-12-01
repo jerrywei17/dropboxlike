@@ -779,6 +779,123 @@ func (x *MountResponse) GetPath() string {
 	return ""
 }
 
+type UnshareRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NsId          int64                  `protobuf:"varint,1,opt,name=ns_id,json=nsId,proto3" json:"ns_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UnshareRequest) Reset() {
+	*x = UnshareRequest{}
+	mi := &file_dbx_v1_sharing_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UnshareRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UnshareRequest) ProtoMessage() {}
+
+func (x *UnshareRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_sharing_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UnshareRequest.ProtoReflect.Descriptor instead.
+func (*UnshareRequest) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_sharing_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *UnshareRequest) GetNsId() int64 {
+	if x != nil {
+		return x.NsId
+	}
+	return 0
+}
+
+type UnshareResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The folder of the owner's root namespace that now holds the contents:
+	// the owner's mount point turned back into a folder, or a new folder if
+	// the owner had no mount.
+	Path   string `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	FileId string `protobuf:"bytes,2,opt,name=file_id,json=fileId,proto3" json:"file_id,omitempty"`
+	// Live entries moved into the owner's root namespace.
+	Moved int32 `protobuf:"varint,3,opt,name=moved,proto3" json:"moved,omitempty"`
+	// Members removed, the owner not counted.
+	MembersRemoved int32 `protobuf:"varint,4,opt,name=members_removed,json=membersRemoved,proto3" json:"members_removed,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *UnshareResponse) Reset() {
+	*x = UnshareResponse{}
+	mi := &file_dbx_v1_sharing_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UnshareResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UnshareResponse) ProtoMessage() {}
+
+func (x *UnshareResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_sharing_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UnshareResponse.ProtoReflect.Descriptor instead.
+func (*UnshareResponse) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_sharing_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *UnshareResponse) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *UnshareResponse) GetFileId() string {
+	if x != nil {
+		return x.FileId
+	}
+	return ""
+}
+
+func (x *UnshareResponse) GetMoved() int32 {
+	if x != nil {
+		return x.Moved
+	}
+	return 0
+}
+
+func (x *UnshareResponse) GetMembersRemoved() int32 {
+	if x != nil {
+		return x.MembersRemoved
+	}
+	return 0
+}
+
 var File_dbx_v1_sharing_proto protoreflect.FileDescriptor
 
 const file_dbx_v1_sharing_proto_rawDesc = "" +
@@ -832,14 +949,22 @@ const file_dbx_v1_sharing_proto_rawDesc = "" +
 	"\x04path\x18\x02 \x01(\tR\x04path\"<\n" +
 	"\rMountResponse\x12\x17\n" +
 	"\afile_id\x18\x01 \x01(\tR\x06fileId\x12\x12\n" +
-	"\x04path\x18\x02 \x01(\tR\x04path2\xb4\x03\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\"%\n" +
+	"\x0eUnshareRequest\x12\x13\n" +
+	"\x05ns_id\x18\x01 \x01(\x03R\x04nsId\"}\n" +
+	"\x0fUnshareResponse\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12\x17\n" +
+	"\afile_id\x18\x02 \x01(\tR\x06fileId\x12\x14\n" +
+	"\x05moved\x18\x03 \x01(\x05R\x05moved\x12'\n" +
+	"\x0fmembers_removed\x18\x04 \x01(\x05R\x0emembersRemoved2\xf0\x03\n" +
 	"\x0eSharingService\x12F\n" +
 	"\vShareFolder\x12\x1a.dbx.v1.ShareFolderRequest\x1a\x1b.dbx.v1.ShareFolderResponse\x12O\n" +
 	"\x0eListNamespaces\x12\x1d.dbx.v1.ListNamespacesRequest\x1a\x1e.dbx.v1.ListNamespacesResponse\x12F\n" +
 	"\vListMembers\x12\x1a.dbx.v1.ListMembersRequest\x1a\x1b.dbx.v1.ListMembersResponse\x12@\n" +
 	"\tSetMember\x12\x18.dbx.v1.SetMemberRequest\x1a\x19.dbx.v1.SetMemberResponse\x12I\n" +
 	"\fRemoveMember\x12\x1b.dbx.v1.RemoveMemberRequest\x1a\x1c.dbx.v1.RemoveMemberResponse\x124\n" +
-	"\x05Mount\x12\x14.dbx.v1.MountRequest\x1a\x15.dbx.v1.MountResponseB Z\x1edropboxlike/proto/dbx/v1;dbxv1b\x06proto3"
+	"\x05Mount\x12\x14.dbx.v1.MountRequest\x1a\x15.dbx.v1.MountResponse\x12:\n" +
+	"\aUnshare\x12\x16.dbx.v1.UnshareRequest\x1a\x17.dbx.v1.UnshareResponseB Z\x1edropboxlike/proto/dbx/v1;dbxv1b\x06proto3"
 
 var (
 	file_dbx_v1_sharing_proto_rawDescOnce sync.Once
@@ -853,7 +978,7 @@ func file_dbx_v1_sharing_proto_rawDescGZIP() []byte {
 	return file_dbx_v1_sharing_proto_rawDescData
 }
 
-var file_dbx_v1_sharing_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_dbx_v1_sharing_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_dbx_v1_sharing_proto_goTypes = []any{
 	(*ShareFolderRequest)(nil),     // 0: dbx.v1.ShareFolderRequest
 	(*ShareFolderResponse)(nil),    // 1: dbx.v1.ShareFolderResponse
@@ -869,6 +994,8 @@ var file_dbx_v1_sharing_proto_goTypes = []any{
 	(*RemoveMemberResponse)(nil),   // 11: dbx.v1.RemoveMemberResponse
 	(*MountRequest)(nil),           // 12: dbx.v1.MountRequest
 	(*MountResponse)(nil),          // 13: dbx.v1.MountResponse
+	(*UnshareRequest)(nil),         // 14: dbx.v1.UnshareRequest
+	(*UnshareResponse)(nil),        // 15: dbx.v1.UnshareResponse
 }
 var file_dbx_v1_sharing_proto_depIdxs = []int32{
 	3,  // 0: dbx.v1.ListNamespacesResponse.namespaces:type_name -> dbx.v1.NamespaceInfo
@@ -879,14 +1006,16 @@ var file_dbx_v1_sharing_proto_depIdxs = []int32{
 	8,  // 5: dbx.v1.SharingService.SetMember:input_type -> dbx.v1.SetMemberRequest
 	10, // 6: dbx.v1.SharingService.RemoveMember:input_type -> dbx.v1.RemoveMemberRequest
 	12, // 7: dbx.v1.SharingService.Mount:input_type -> dbx.v1.MountRequest
-	1,  // 8: dbx.v1.SharingService.ShareFolder:output_type -> dbx.v1.ShareFolderResponse
-	4,  // 9: dbx.v1.SharingService.ListNamespaces:output_type -> dbx.v1.ListNamespacesResponse
-	7,  // 10: dbx.v1.SharingService.ListMembers:output_type -> dbx.v1.ListMembersResponse
-	9,  // 11: dbx.v1.SharingService.SetMember:output_type -> dbx.v1.SetMemberResponse
-	11, // 12: dbx.v1.SharingService.RemoveMember:output_type -> dbx.v1.RemoveMemberResponse
-	13, // 13: dbx.v1.SharingService.Mount:output_type -> dbx.v1.MountResponse
-	8,  // [8:14] is the sub-list for method output_type
-	2,  // [2:8] is the sub-list for method input_type
+	14, // 8: dbx.v1.SharingService.Unshare:input_type -> dbx.v1.UnshareRequest
+	1,  // 9: dbx.v1.SharingService.ShareFolder:output_type -> dbx.v1.ShareFolderResponse
+	4,  // 10: dbx.v1.SharingService.ListNamespaces:output_type -> dbx.v1.ListNamespacesResponse
+	7,  // 11: dbx.v1.SharingService.ListMembers:output_type -> dbx.v1.ListMembersResponse
+	9,  // 12: dbx.v1.SharingService.SetMember:output_type -> dbx.v1.SetMemberResponse
+	11, // 13: dbx.v1.SharingService.RemoveMember:output_type -> dbx.v1.RemoveMemberResponse
+	13, // 14: dbx.v1.SharingService.Mount:output_type -> dbx.v1.MountResponse
+	15, // 15: dbx.v1.SharingService.Unshare:output_type -> dbx.v1.UnshareResponse
+	9,  // [9:16] is the sub-list for method output_type
+	2,  // [2:9] is the sub-list for method input_type
 	2,  // [2:2] is the sub-list for extension type_name
 	2,  // [2:2] is the sub-list for extension extendee
 	0,  // [0:2] is the sub-list for field type_name
@@ -903,7 +1032,7 @@ func file_dbx_v1_sharing_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_dbx_v1_sharing_proto_rawDesc), len(file_dbx_v1_sharing_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   14,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

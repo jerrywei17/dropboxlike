@@ -243,7 +243,8 @@ CREATE TABLE devices (
     name           TEXT NOT NULL,          -- 用於衝突副本命名
     platform       TEXT NOT NULL,          -- windows / macos / linux / web
     last_seen_at   TIMESTAMPTZ,
-    revoked_at     TIMESTAMPTZ
+    revoked_at     TIMESTAMPTZ,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()   -- M5a
 );
 
 -- refresh token 只存 SHA-256；使用時輪換（舊的標記 rotated），
@@ -263,7 +264,9 @@ CREATE TABLE namespaces (
     kind           TEXT NOT NULL,          -- 'root' | 'shared'
     owner_id       BIGINT NOT NULL REFERENCES users,
     next_seq       BIGINT NOT NULL DEFAULT 1,  -- journal 序號產生器
-    name           TEXT                        -- shared：分享時的資料夾名稱，新成員的預設掛載名稱（M4）
+    name           TEXT,                       -- shared：分享時的資料夾名稱，新成員的預設掛載名稱（M4）
+    journal_floor  BIGINT NOT NULL DEFAULT 0,  -- cursor 低於此值須 full resync（M5a，§5.3）
+    unshared_at    TIMESTAMPTZ                 -- shared：取消分享的時間，之後沒有成員也沒有內容（M5a，§8.1）
 );
 
 CREATE TABLE namespace_members (
@@ -335,7 +338,7 @@ CREATE TABLE blocks (
     stored_size    INT NOT NULL,           -- 壓縮後
     refcount       BIGINT NOT NULL DEFAULT 0,
     state          TEXT NOT NULL,          -- 'pending' | 'committed' | 'gc_candidate'
-    zero_since     TIMESTAMPTZ,            -- refcount 歸零時間，供 GC 延遲刪除
+    zero_since     TIMESTAMPTZ,            -- 沒有被引用的起始時間：pending 為建立時間，gc_candidate 為 refcount 歸零時間（§10.3）
     PRIMARY KEY (user_id, hash)
 );
 ```
@@ -350,7 +353,10 @@ CREATE TABLE blocks (
 - **資料夾的 `latest_rev`** 是最後一次建立 / 移動它的 journal seq，資料夾沒有 `file_revisions`。**檔案移動**會新增一個沿用原 blocklist 的 revision（rev = 該次 seq，refcount 隨之 +1），讓 `latest_rev` 永遠指向一筆 revision，`parent_rev` 也能擋住並行的移動。移動資料夾時子孫只改路徑，不改 rev。
 - **配額**：`used_bytes` 計算 namespace owner 所有存在中檔案最新版本的大小（新增 +size、修改 +新−舊、刪除 −size）；歷史版本暫不計入。
 - **分區**：三張大表以 `ns_id` hash 分區（初期 64 個分區），同一 namespace 的資料落在同一分區，查詢永遠帶 `ns_id`。正式環境使用 Cloud SQL，不支援 Citus；超過單一實例容量時，改用 AlloyDB 或在應用層依 `ns_id` 分片（見 §12.5）。所有查詢都帶 `ns_id`，正是為了保留分片的空間。
-- **Journal 保留**：journal 會被壓實（compaction）。對超過 90 天的 journal，同一 `file_id` 只保留最後一筆。cursor 落後太多（早於壓實點）的客戶端要做一次完整重新列舉（full resync）。
+- **Journal 保留與 `journal_floor`（M5a）**：版本清理（§6.7）會刪掉舊 revision，引用它們的舊 journal 項目就拿不到內容（blocklist 為空）。因此每個 namespace 記一個 `journal_floor`：清理刪除某個 revision 時，floor 提高到「取代它的那個 revision 的 rev」；清空回收站刪除某個項目時，提高到它的 `deleted_seq`。`ListChanges` 收到 `cursor < journal_floor` 就回 `reset = true`，客戶端做一次 full resync（以三棵樹比對，不會誤刪本地修改，R6）。
+  - 為什麼 floor 之後的 journal 一定只引用還在的 revision：journal 項目引用的 rev 一律是寫入當下該檔案的 `latest_rev`（新增、修改、還原是新的 rev；移動資料夾的子孫、分享時的 `add` 是當下的最新版），所以 seq 大於「取代者 rev」的項目不會再引用被取代的版本；被清掉的回收站項目在 `deleted_seq` 之後沒有任何項目。
+  - 只有離線超過 30 天（沒拉到 30 天前就已存在的變更）的客戶端會碰到 floor。新客戶端本來就從 full resync 開始。
+  - journal 列本身目前不刪除（每列很小）；之後要壓實時，`seq < journal_floor` 的列可以直接刪掉，不影響任何客戶端。
 
 ---
 
@@ -382,7 +388,7 @@ sequenceDiagram
 - WebSocket 斷線時，客戶端退回每 60 秒輪詢 `ListChanges`；重連後立即拉一次補齊。
 - **Redis 頻道**：每個 namespace 一個頻道 `dbx:ns:{ns_id}`，內容是該次寫入 transaction 的最後一個 seq（十進位字串）。Metadata Service 在 transaction **commit 之後**發布；發布失敗只記日誌，不影響寫入結果（通知只是提示）。
 - **Notification Service**：每個實例只 `SUBSCRIBE` 目前有本地訂閱者的 namespace 頻道（第一個訂閱者出現時訂閱，最後一個離開時取消）。客戶端訂閱時，伺服器檢查其對該 namespace 的讀取權限，並**立即回送一次該 namespace 目前的 latest_seq**，補上「連線建立前」的空窗。
-- **WebSocket 驗證**：升級請求帶 `Authorization: Bearer <access_token>`（與 gRPC 相同的 JWT）。access token 到期時伺服器以 close code `4001` 關閉連線，客戶端換新 token 後重連；因此撤銷的裝置最多 15 分鐘內失去通知（refresh 已失敗）。Web 前端（M5）無法設定 header，屆時另議（例如 `Sec-WebSocket-Protocol` 帶 token）。
+- **WebSocket 驗證**：升級請求帶 `Authorization: Bearer <access_token>`（與 gRPC 相同的 JWT）。access token 到期時伺服器以 close code `4001` 關閉連線，客戶端換新 token 後重連。裝置被撤銷時（§9.1），notify 立即以 close code `4003` 關閉該裝置的連線，之後的重連因 refresh 失敗而無法成功。Web 前端（M5b）無法設定 header，屆時另議（例如 `Sec-WebSocket-Protocol` 帶 token）。
 - **活性**：伺服器每 30 秒送 `{"type":"ping"}`；客戶端 75 秒內沒收到任何訊息就視為斷線並重連（指數退避 1s → 60s）。SIGTERM 時伺服器先送 `{"type":"reconnect"}`，再以 close code `1001`（going away）關閉所有連線；客戶端隨機延遲 0–10 秒後重連到其他實例（§12.2）。
 
 ### 6.2 上傳流程
@@ -491,6 +497,7 @@ service SharingService {   // M4，§8.1
   rpc SetMember(SetMemberRequest) returns (SetMemberResponse);             // owner：新增成員（自動掛載）或改角色
   rpc RemoveMember(RemoveMemberRequest) returns (RemoveMemberResponse);    // owner 移除他人；email 空白 = 自己離開
   rpc Mount(MountRequest) returns (MountResponse);                         // 重新掛載
+  rpc Unshare(UnshareRequest) returns (UnshareResponse);                   // M5a，owner：取消分享，內容搬回自己的 root（§8.1）
 }
 message ShareFolderRequest  { string path = 1; }                           // 自己 root namespace 中的路徑
 message ShareFolderResponse { int64 ns_id = 1; string mount_file_id = 2; int32 moved = 3; }
@@ -508,6 +515,21 @@ message SetMemberResponse { int64 user_id = 1; bool added = 2; string mount_path
 message RemoveMemberRequest  { int64 ns_id = 1; string email = 2; }
 message MountRequest  { int64 ns_id = 1; string path = 2; }               // path 空 = /<name>（自動避開已佔用的名稱）
 message MountResponse { string file_id = 1; string path = 2; }
+message UnshareRequest  { int64 ns_id = 1; }
+message UnshareResponse { string path = 1; string file_id = 2; int32 moved = 3; int32 members_removed = 4; } // path / file_id：內容在 owner root 中的資料夾
+
+service AccountService {   // M5a，§9.1
+  rpc GetAccount(GetAccountRequest) returns (Account);                     // email、配額、用量
+  rpc ListDevices(ListDevicesRequest) returns (ListDevicesResponse);       // 自己的裝置（含已撤銷的），current 標出呼叫者
+  rpc RevokeDevice(RevokeDeviceRequest) returns (RevokeDeviceResponse);    // 撤銷自己的某台裝置；撤銷呼叫者自己 = 登出
+}
+message Account { int64 user_id = 1; string email = 2; int64 root_ns_id = 3; int64 quota_bytes = 4; int64 used_bytes = 5; int64 created_unix_ms = 6; }
+message Device {
+  string device_id = 1; string name = 2; string platform = 3;
+  int64 created_unix_ms = 4; int64 last_seen_unix_ms = 5; int64 revoked_unix_ms = 6;  // 0 = 未撤銷
+  bool current = 7;
+}
+message RevokeDeviceRequest { string device_id = 1; }
 
 service BlockService {
   // 下載用 presigned URL。必須指定 (ns_id, file_id, rev)，伺服器確認呼叫者可讀該
@@ -534,7 +556,7 @@ message ListChangesResponse {
   repeated Change changes = 1;
   int64  new_cursor = 2;
   bool   has_more   = 3;
-  bool   reset      = 4;   // cursor 太舊（早於壓實點）或超過最新 seq，需 full resync
+  bool   reset      = 4;   // cursor 低於 journal_floor（§5.3）或超過最新 seq，需 full resync
 }
 message Change {           // 該 seq 之後此 file_id 的完整狀態，客戶端直接 upsert / 刪除
   string file_id  = 1;
@@ -618,6 +640,8 @@ message DeletedEntry {
 {"type": "reconnect"}   // 伺服器即將關閉
 ```
 
+close code：`4001` access token 到期（換新 token 後重連）、`4003` 裝置已被撤銷（M5a）、`1001` 伺服器關閉、`1013` Redis 不可用（客戶端改為輪詢）。
+
 ### 6.7 版本歷史與回收站（M3）
 
 刪除與修改都不會真的丟掉內容：`file_revisions` 保留每一個版本，刪除只把 `files` 標成 `is_deleted`。版本歷史與回收站都建立在這兩點上。
@@ -630,7 +654,12 @@ message DeletedEntry {
   - 救回的檔案計入配額，超過回 `QUOTA_EXCEEDED`。
 - **`deleted_seq`**：`DeleteFile` 先刪子孫（深者先）再刪最上層，最上層那筆 journal 的 seq 就是整批的 `deleted_seq`，同一次刪除的所有列都記這個值。「最上層」= `journal(ns_id, deleted_seq).file_id` 等於自己。
 - **`ListDeleted`**（回收站）：列出 path 底下 **30 天內**刪除、目前仍是刪除狀態的項目，只列每次刪除的最上層（刪資料夾只列資料夾，附上整批項目數），由新到舊。指定一個已刪除資料夾的路徑時，列出它當時的內容（用來單獨救回資料夾裡的某個檔案）。超過 30 天的項目不再列出，也不能還原（`FailedPrecondition`）。
-- **保留期**：回收站 30 天（§14 R8）。歷史版本目前全部保留；過期版本清理與 block GC 由 M5 的 worker 負責（§10.3），屆時版本歷史也以 30 天為界（目前版本永遠保留）。
+- **保留期（M5a 由 worker 執行，§10.3）**：
+  - **回收站**：刪除超過 30 天的項目連同它所有的 revision 永久刪除（`files` 列與 `file_revisions` 列）。30 天的界線與 `ListDeleted` / `RestoreRevision` 相同，所以 worker 只會刪掉已經無法還原的東西。
+  - **歷史版本**：一個版本**被下一個版本取代超過 30 天**就刪除（不是「建立超過 30 天」：一個存在很久、昨天才被改掉的版本仍可還原 30 天）。每個檔案的最新版本（`latest_rev`）永遠保留，已刪除檔案的最新版本保留到它離開回收站為止。
+  - 刪除 revision 時，它引用的 block（以 `block_owner_id` 為範圍，每個 revision 的不同 hash 各算一次）refcount −1，歸零的轉為 `gc_candidate`。配額不變（歷史版本不計入配額，§5.3）。
+  - 同時提高 namespace 的 `journal_floor`（§5.3）。
+  - worker 逐一處理 namespace，每批在持有該 namespace 列鎖的 transaction 內進行，因此與 `RestoreRevision`（也鎖 namespace）互斥：還原拿到的版本不會在中途被刪。
 - 客戶端透過 journal 收到 `restore`，與 `add` / `modify` 一樣套用（下載內容、建資料夾），同步引擎不需要特別處理。
 - 客戶端指令：`client history PATH`、`client restore PATH REV`、`client trash [PATH]`、`client undelete PATH [--to PATH]`（救回該路徑最近一次刪除的項目）。
 
@@ -795,7 +824,7 @@ daemon（`client sync LOCAL_DIR`）以「同步輪次」為單位運作，每輪
 
 **觸發輪次**：fsnotify 事件（debounce 500 ms）、通知 `latest_seq > cursor`、WebSocket 斷線時每 60 秒、每 10 分鐘兜底、上一輪有 busy 檔案或失敗（退避 1s → 5 分鐘）。
 
-M3 加入：`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除確認流程（上方步驟 5）、版本歷史與回收站（§6.7）。M4 加入：多 namespace（§8.4）——每個 namespace 一個引擎與一個狀態檔。尚未實作：傳輸佇列持久化與限速（M5）。
+M3 加入：`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除確認流程（上方步驟 5）、版本歷史與回收站（§6.7）。M4 加入：多 namespace（§8.4）——每個 namespace 一個引擎與一個狀態檔。尚未實作：傳輸佇列持久化與限速（M5b）。
 
 ## 8. 分享與權限
 
@@ -837,26 +866,41 @@ M3 加入：`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除
 
 | 操作 | 誰可以 | 效果 |
 |------|--------|------|
-| `SetMember(ns, email, role)` | owner | 新增成員（`editor` / `viewer`）或改角色。新成員立即在自己 root 的 `/<name>` 掛載（已被佔用時用 `<name> (2)`、`(3)`…），不需對方接受（邀請 / 接受流程延到 M5 與 Web 一起做） |
+| `SetMember(ns, email, role)` | owner | 新增成員（`editor` / `viewer`）或改角色。新成員立即在自己 root 的 `/<name>` 掛載（已被佔用時用 `<name> (2)`、`(3)`…），不需對方接受（邀請 / 接受流程延到 M5b 與 Web 一起做） |
 | `RemoveMember(ns, email)` | owner 移除他人；任何成員移除自己（離開） | 刪除成員資格與其掛載點（被移除者 root 的 journal 寫 `delete`）。owner 不能離開 |
 | `Mount(ns, path)` | 沒有掛載點的成員 | 重新掛載（例如在本地刪掉掛載資料夾之後，見 §8.4） |
 | `ListNamespaces` | 任何用戶 | 自己所屬的 namespace：角色、名稱、owner、掛載點路徑 |
 | `ListMembers(ns)` | 成員 | 成員與角色 |
+| `Unshare(ns)`（M5a） | owner | 取消分享：所有其他成員移除（掛載點刪除），內容與回收站搬回 owner 的 root，見下方 |
 
-lock 順序一律「shared namespace → 成員的 root namespace」，避免死結。
+lock 順序一律「shared namespace → 成員的 root namespace（多個時依 ns_id 由小到大）」，避免死結。
+
+**取消分享（`Unshare`，M5a，單一 transaction）**——`ShareFolder` 的反向：
+
+1. 鎖住 shared namespace（確認呼叫者是 owner），再依 ns_id 順序鎖住所有成員的 root namespace。
+2. 決定內容在 owner root 中的位置：owner 有掛載點就是**掛載點那一列本身**（`mount_ns_id` 清掉、原地變回一般資料夾，`file_id` 不變，journal `modify`）；沒有掛載點（owner 先前卸載了）就新建 `/<name>`（被佔用時 `<name> (2)`…，journal `add`）。
+3. owner root 的 `next_seq` 提高到 `max(root.next_seq, shared.next_seq)`，讓搬回來的 revision 編號一定小於之後的新 seq（與分享時相同的理由）。
+4. shared namespace 的所有 `files` 列（存在中與回收站中）連同所有 revision 搬到 owner root，路徑加上資料夾前綴，`file_id` 不變。存在中的項目依路徑由淺到深各寫一筆 journal `add`（rev 沿用 `latest_rev`）。回收站中的項目每個刪除批次換一個新的 `deleted_seq`（從 owner root 配發，不寫 journal），避免和 root 原有的批次撞號；回收站因此保留，30 天內仍可救回。
+5. 移除所有非 owner 成員：刪除 `namespace_members` 與他們的掛載點（各自 root 的 journal 寫 `delete`）。最後刪除 owner 的成員資格、設定 `namespaces.unshared_at`。shared namespace 的 journal 留著，但已沒有人能讀。
+6. 角色快取失效（§8.2）；通知 owner 與所有被移除成員的 root。
+
+**刪除分享資料夾** = `Unshare` 後由 owner 照一般方式刪除該資料夾（進 owner 的回收站）。不另外提供「直接刪掉整個 namespace」：那會繞過回收站。
+
+客戶端（§8.4）：其他成員看到的是掛載點消失，照一般卸載處理（改過的檔案留下）。owner 的裝置看到掛載點那一列變回一般資料夾（同一個 `file_id`，`mount_ns_id = 0`），**反向交接**：把該 namespace 狀態檔中的 Synced tree 與雜湊快取加上資料夾前綴搬回 root 的狀態（只搬伺服器上確實已在 root 的 file_id），本地檔案不刪、不重下載。
 
 ### 8.2 權限
 
 | 角色 | 讀 | 寫 | 邀請 / 移除成員 | 刪除 namespace |
 |------|----|----|------------------|----------------|
-| owner | ✓ | ✓ | ✓ | ✓（M5） |
+| owner | ✓ | ✓ | ✓ | ✓（`Unshare`，M5a） |
 | editor | ✓ | ✓ | ✗ | ✗ |
 | viewer | ✓ | ✗ | ✗ | ✗ |
 
-- 每個 Metadata / Block API 呼叫都檢查 `(user_id, ns_id)` 的角色（`namespace_members`）；被移除的成員立即失去存取權。角色快取（Redis，TTL 60 秒，成員變動時主動失效）延到 M5：目前每次查 PostgreSQL 的主鍵索引，中型規模下足夠。
+- 每個 Metadata / Block API 呼叫都檢查 `(user_id, ns_id)` 的角色（`namespace_members`）；被移除的成員立即失去存取權。
+- **角色快取（M5a）**：Redis，鍵 `dbx:role:{ns}:{user}`，值 `<generation>:<role>`（不是成員時 role 為 `-`），TTL 60 秒。每個 namespace 有一個世代計數 `dbx:rolegen:{ns}`；查詢時以一次 `MGET` 同時取世代與快取值，世代相符才算命中，否則查 PostgreSQL 再寫回（帶讀到的世代）。成員變動（`SetMember`、`RemoveMember`、`Unshare`）在 transaction commit 之後 `INCR` 世代。這樣「讀到舊角色的請求在失效之後才寫回快取」的競態也不會留下過期資料：它寫回的是舊世代。Redis 不可用時直接查 PostgreSQL；`INCR` 失敗時最多 60 秒內仍用舊角色（記 warn 日誌）。transaction 內需要鎖定一致性的檢查（`SharingService` 內）一律直接查 PostgreSQL。
 - 編輯者修改分享資料夾的檔案時沿用**自己**的 block（`block_owner_id` = 提交者，§4.2），缺的由自己上傳；其他成員依 `block_owner_id` 下載。
 - 配額：分享 namespace 的空間計入 owner 的配額（編輯者的寫入也算 owner 的）。
-- 刪除整個 shared namespace（owner）與 unshare 延到 M5；M4 中 owner 可以刪除裡面的內容。
+- 刪除整個 shared namespace：見 §8.1 的 `Unshare`（M5a）。
 - 通知：被移除的成員在重新連線前仍可能收到該 namespace 的 `changed`（只有 seq，不含資料），`ListChanges` 會被拒絕。
 
 ### 8.3 公開連結（MVP 後期）
@@ -868,7 +912,7 @@ lock 順序一律「shared namespace → 成員的 root namespace」，避免死
 本地仍只有一個同步根目錄，掛載點是其中的子資料夾。每個 namespace 由一個獨立的同步引擎（§7.8 的 `Engine`，三棵樹與 cursor 各自獨立）負責：root namespace 的引擎同步整個根目錄，**掛載點資料夾對它來說是不透明的**（掃描不進入、Planner 不碰裡面）；每個掛載點各有一個引擎，以掛載資料夾為根目錄。協調器（`Syncer`）每輪：
 
 1. root 引擎 `ListChanges`，再呼叫 `ListNamespaces` 取得角色。
-2. **卸載**：已掛載的 namespace 在 root 的 Remote tree 中已沒有對應的掛載點（被移除、離開、在別的裝置刪掉）→ 刪除本地內容與上次同步相同的檔案、清掉空資料夾，**改過或新增的檔案留下**（之後成為 root 的本地新增，上傳到自己的空間），再丟掉該 namespace 的本地狀態。這是伺服器端的事實，不經大量刪除保護（被移除者本來就無權保留 owner 的資料；內容仍在 shared namespace，重新加入即可取回）。
+2. **卸載**：已掛載的 namespace 在 root 的 Remote tree 中已沒有對應的掛載點（被移除、離開、在別的裝置刪掉）→ 刪除本地內容與上次同步相同的檔案、清掉空資料夾，**改過或新增的檔案留下**（之後成為 root 的本地新增，上傳到自己的空間），再丟掉該 namespace 的本地狀態。這是伺服器端的事實，不經大量刪除保護（被移除者本來就無權保留 owner 的資料；內容仍在 shared namespace，重新加入即可取回）。**例外（M5a，取消分享）**：若掛載點那一列仍在 root 的 Remote tree、只是變回一般資料夾（`mount_ns_id = 0`），代表 owner 取消了分享、內容已搬回 root，此時改為**反向交接**——Synced tree 與雜湊快取加上資料夾路徑前綴搬回 root 的狀態（只搬 root Remote tree 中有的 file_id），本地什麼都不刪；之後 root 引擎照常比對，沒變的檔案三方一致、不需傳輸，改過的照一般規則上傳。
 3. **掛載**：root 的 Synced tree 中已有該掛載點（本地資料夾已存在）、但還沒有引擎的 namespace → 建立狀態檔（`<config-dir>/ns/<ns_id>.db`）、拉取一次，然後把 root Synced tree 與雜湊快取中位於掛載資料夾底下的項目**搬進**新 namespace 的狀態（路徑去掉前綴；Synced 只搬伺服器上確實在該 namespace 的 file_id）。分享資料夾時 file_id 不變，所以本地檔案不需重傳、重下載或重新計算雜湊。
 4. 依序跑每個掛載點的引擎（根目錄 = root Synced tree 中掛載點的路徑），最後跑 root 引擎。
 5. 掛載點資料夾消失時該引擎本輪跳過（`ErrRootGone` 只停該掛載點）；掛載資料夾被換掉（inode 不同）時不停止，而是清空該 namespace 的 Synced tree 與雜湊快取、重新比對：兩邊都變成「新增」，相同內容直接對應、不同就產生衝突副本，**不會因此刪除任何一邊的東西**。
@@ -891,7 +935,7 @@ root 引擎對掛載點的規則（其餘照 §7.8）：
 
 **通知**：WebSocket 訂閱 root 與所有已掛載的 namespace；掛載集合改變時重新連線訂閱新的集合。任何 namespace 的 `latest_seq` 大於其 cursor 就排一輪。
 
-**CLI 路徑**：`history`、`restore`、`trash`、`undelete`、`exclude`、`include`、`ls` 的路徑一律是「同步根目錄下的路徑」，客戶端以 `ListNamespaces` 的掛載點路徑換算成 (ns, namespace 內路徑)。新增指令：`share DIR`、`shares`、`members DIR`、`invite DIR EMAIL [--role editor|viewer]`、`remove-member DIR EMAIL`、`leave DIR`、`mount NS_ID [PATH]`。
+**CLI 路徑**：`history`、`restore`、`trash`、`undelete`、`exclude`、`include`、`ls` 的路徑一律是「同步根目錄下的路徑」，客戶端以 `ListNamespaces` 的掛載點路徑換算成 (ns, namespace 內路徑)。新增指令：`share DIR`、`shares`、`members DIR`、`invite DIR EMAIL [--role editor|viewer]`、`remove-member DIR EMAIL`、`leave DIR`、`mount NS_ID [PATH]`；M5a 加上 `unshare DIR`。
 
 ---
 
@@ -907,9 +951,19 @@ root 引擎對掛載點的規則（其餘照 §7.8）：
 | 防止 hash 偽造 | 上傳後伺服器驗證內容 hash；未驗證的 block 不得被 commit 引用 |
 | 去重下的存取控制 | 下載 block 前檢查請求者有權存取的某個 revision 確實引用該 `(block_owner_id, hash)`（不能只憑 hash 下載） |
 | 靜態加密 | 物件儲存 SSE；PostgreSQL 磁碟加密 |
-| 本地 | refresh token 存 OS keychain（macOS Keychain / Windows Credential Manager / libsecret）。**M1–M4 暫存在客戶端設定目錄的 `credentials.json`（權限 0600）**，keychain 與 Device Authorization Grant 於 M5 與 Web 一起做 |
+| 本地 | refresh token 存 OS keychain（macOS Keychain / Windows Credential Manager / libsecret）。**M1–M4 暫存在客戶端設定目錄的 `credentials.json`（權限 0600）**，keychain 與 Device Authorization Grant 於 M5b 與 Web 一起做 |
 | 稽核 | 登入、裝置授權、分享、權限變更、大量刪除寫入稽核日誌 |
 | 濫用防護 | Gateway 依用戶與 IP 限流；上傳配額檢查 |
+
+### 9.1 裝置管理與撤銷（M5a）
+
+- `AccountService.ListDevices` 列出自己的所有裝置（名稱、平台、建立時間、最後活動時間 = 最後一次 login / refresh、撤銷時間），`current` 標出發出請求的裝置。
+- `AccountService.RevokeDevice(device_id)`：只能撤銷自己的裝置；撤銷呼叫者自己 = 登出（客戶端 `logout` 指令會順便刪掉本地的 `credentials.json`）。效果：
+  1. `devices.revoked_at = now()`，該裝置所有 refresh token 標為撤銷 → 之後的 `Refresh` 一律失敗。
+  2. 在 Redis 頻道 `dbx:revoked` 發布 device_id。每個 api 與 notify 實例在記憶體中維護「最近撤銷的裝置」集合：啟動時從 DB 載入 `revoked_at` 在 access token 有效期（15 分鐘）內的裝置，之後訂閱該頻道即時加入，並每分鐘從 DB 重新載入一次（補上 Redis 斷線期間漏掉的訊息）。集合中的項目過了 15 分鐘就移除——那時該裝置所有 access token 都已過期。
+  3. gRPC interceptor 驗證 JWT 後檢查該集合，命中即回 `Unauthenticated`；notify 收到撤銷訊息時以 close code `4003` 關閉該裝置的連線，建立連線時也檢查。所以撤銷**立即生效**；只有 Redis 不可用時，最多延遲到下一次每分鐘的 DB 重新載入。
+- 撤銷不可復原；要再使用該電腦就重新 `login`（建立新裝置）。
+- admin CLI 也可撤銷任何裝置（§13.4），走同一段程式。
 
 ---
 
@@ -947,9 +1001,36 @@ stateDiagram-v2
     gc_candidate --> [*]: 歸零超過 7 天 → GC 刪除物件
 ```
 
-- refcount 在 commit 的同一個 transaction 中增加；版本清理 worker 刪除過期 revision 時減少。
+- refcount = 引用該 block 的 revision 數（每個 revision 的不同 hash 各算一次）。commit、移動、還原新增 revision 時在同一個 transaction 中增加；版本清理 worker 刪除 revision 時減少，歸零時 `state = gc_candidate`、`zero_since = now()`。
 - **延遲 7 天刪除**是為了避開競態：客戶端可能在 `NEED_BLOCKS` 判定「已存在」之後、commit 之前，該 block 剛好被 GC。commit 時伺服器若發現 block 處於 `gc_candidate`，會把它拉回 `committed`；只有 7 天都無人引用才真正刪除。
 - 每週一次全量對帳：比對物件儲存清單與 `blocks` 表，修正漂移。
+
+**實作（M5a，`internal/worker`）**：三個工作，`server worker versions|gc|reconcile|all`。
+
+| 工作 | 預設間隔 | 內容 |
+|------|----------|------|
+| `versions` | 每天 | 依 §6.7 清空過期回收站、刪除過期版本、refcount −1、提高 `journal_floor` |
+| `gc` | 每天 | 刪除過期的 `pending`（`zero_since` 超過 24 小時）與 `gc_candidate`（超過 7 天）block：先刪物件、再刪列；順便更新儲存量指標 |
+| `reconcile` | 每週 | 逐一用戶比對物件清單與 `blocks` 表 |
+
+`pending` 的 `zero_since` 是列建立的時間（Block Service 在 `Stat` 確認物件存在後建立該列）。
+
+**GC 刪除一個 block 的步驟**（關鍵是「刪物件時持有列鎖」）：
+
+1. 取一批到期候選（每次最多 10,000 個）。
+2. **防漂移檢查**：在同一個 transaction 中把候選放進暫存表，與 `file_revisions` 的 blocklist（`block_owner_id`, hash）做一次 hash join。任何仍被引用的候選都是 refcount 漂移（程式錯誤）：不刪，refcount 改成實際引用數、狀態改回 `committed`，計入 `dbx_gc_refcount_drift_total` 並記 error 日誌。這是一次全表掃描，所以 `gc` 每天跑而不是每小時。
+3. 每 100 個一組：`SELECT ... FOR UPDATE SKIP LOCKED` 重新確認狀態與時間仍符合 → 刪除物件（並行）→ 刪除列 → commit。commit 中的 `CommitFile` 若要引用同一個 block，它的 `UPDATE blocks` 會等這把鎖，鎖放開時列已不在 → `Aborted` → 客戶端重試時拿到 `NEED_BLOCKS` 重新上傳。所以**不可能出現「列在、物件不在」而被 commit 引用**。
+4. 刪物件失敗（結果不明）時，該組已嘗試的列照樣刪除、整次執行停止：列不在而物件還在只是孤兒物件，由對帳收回；反過來才會遺失資料。
+5. **GC 在刪掉物件之後、commit 之前當掉**（行程被殺、連線斷）：transaction 回滾，留下「列在、物件不在」的 `gc_candidate` / `pending` 列。為此，GC 可能正在處理的列（**at-risk**：`gc_candidate`，或建立超過 23 小時的 `pending`；多留 1 小時給 worker 與 api 的時鐘差）不被信任：
+   - Block Service 判斷缺少哪些 block 時，at-risk 的列也去 `Stat` 物件，不在就當作缺少（回 `NEED_BLOCKS`，客戶端重傳）。
+   - `CommitFile` 在寫入 transaction 中、引用 block 之前，以 `FOR UPDATE` 鎖住 at-risk 的列再 `Stat` 一次（GC 刪物件時持有同一把鎖，所以鎖到手時看到的就是最終結果）；物件不在 → `Aborted`，客戶端重試時拿到 `NEED_BLOCKS`。剛上傳的 `pending` block 不是 at-risk，一般上傳不多付這次 `Stat`。
+
+**對帳（reconcile）**，每個用戶：
+
+- 載入該用戶所有 `blocks` 列，列出物件儲存 `blocks/{user_id}/` 底下的物件。
+- **孤兒物件**（有物件沒有列，且物件超過 24 小時）：以 `pending`、`zero_since` = 物件時間建立列（`ON CONFLICT DO NOTHING`），交給 GC 依正常流程刪除。不直接刪物件：與 Block Service「`Stat` 到物件就建立 pending 列」的路徑會有競態。
+- **遺失物件**（有列沒有物件）：再查一次列並 `Stat` 確認。`pending` / `gc_candidate` 的列直接刪除（鎖住列、確認狀態後；沒有任何 revision 引用，刪掉只會讓下次 commit 重新上傳）。`committed` 的列代表**資料遺失**：不動它，記 error 日誌（user_id 與 hash），`dbx_reconcile_missing_blocks` 設為數量，觸發最高優先級告警。
+- 多個 worker 實例同時執行同一個工作時，以 PostgreSQL advisory lock（每個工作一把）確保只有一個在跑；正確性本身不依賴這把鎖（所有刪除都在列鎖下重新確認）。
 
 ### 10.4 備份與災難復原
 
@@ -987,6 +1068,26 @@ stateDiagram-v2
 - PG 複製延遲 > 10 秒
 - Block 對帳發現遺失物件（**最高優先級**：代表資料遺失）
 
+### 11.4 實作（M5a）
+
+每個角色在自己的 HTTP port（api `:8080`、notify `:8081`、worker `:8082`）提供 `GET /metrics`（Prometheus 格式，含 Go runtime 與 process 指標）。指標名稱一律 `dbx_` 開頭，label 不含路徑、email 或 user_id（基數與隱私）。
+
+| 指標 | 型別 | 來源 |
+|------|------|------|
+| `dbx_rpc_requests_total{method, code}`、`dbx_rpc_duration_seconds{method}` | counter、histogram | api 的 gRPC interceptor |
+| `dbx_commits_total{result}`（ok / noop / need_blocks / conflict / quota_exceeded） | counter | `CommitFile` |
+| `dbx_change_propagation_seconds` | histogram | `ListChanges`：回傳的每個有 revision 的變更，若是**其他裝置**寫的，記錄 `now − revision.created_at`。超過 10 分鐘的（離線後補拉）不記入，改計 `dbx_change_catchup_total`，否則長期離線的裝置會把 P95 拉爆 |
+| `dbx_notify_connections`、`dbx_notify_messages_total{type}`、`dbx_notify_disconnects_total{reason}` | gauge、counter | notify |
+| `dbx_device_revocations_total` | counter | api |
+| `dbx_worker_runs_total{job, result}`、`dbx_worker_last_success_timestamp_seconds{job}`、`dbx_worker_duration_seconds{job}` | | worker |
+| `dbx_versions_revisions_deleted_total`、`dbx_trash_entries_purged_total` | counter | `versions` |
+| `dbx_gc_blocks_deleted_total{state}`、`dbx_gc_bytes_deleted_total`、`dbx_gc_refcount_drift_total` | counter | `gc` |
+| `dbx_storage_logical_bytes`、`dbx_storage_physical_bytes`（相除 = 去重率） | gauge | `gc`（所有用戶 `used_bytes` 總和；`committed` block 的大小總和） |
+| `dbx_reconcile_missing_blocks`、`dbx_reconcile_orphan_objects` | gauge | `reconcile` |
+
+告警規則在 `deploy/prometheus/alerts.yml`（Prometheus rule 格式，GKE 上以 Managed Prometheus 的 `Rules` 資源套用同一份內容）：傳播延遲 P95 > 5 秒持續 5 分鐘、API 錯誤率（`Internal` / `Unknown` / `Unavailable` / `DataLoss` / `DeadlineExceeded`）> 1% 持續 5 分鐘、**`dbx_reconcile_missing_blocks > 0`（critical）**、refcount 漂移、`versions` / `gc` 超過 2 天沒有成功、`reconcile` 超過 8 天沒有成功。PG 複製延遲取自 Cloud SQL 的 Cloud Monitoring 指標，在 M6 以 Terraform 建立告警政策。本地以 `docker compose --profile obs` 起 Prometheus（`localhost:9090`）抓取三個角色並載入同一份規則。
+
+Tracing（OTLP）尚未接上，留到 M6 與 Cloud Trace 一起做。
 ---
 
 ## 12. 部署與開發環境
@@ -1005,7 +1106,7 @@ stateDiagram-v2
 | JWT 驗證、限流 | 應用程式內 gRPC interceptor | 同左（另加 Cloud Armor 依 IP 限流） |
 | Secrets | `.env`（不 commit，提供 `.env.example`） | **Secret Manager**，經 Secret Manager CSI driver 掛入 |
 | 雲端存取憑證 | MinIO access key | **Workload Identity**（無金鑰） |
-| 背景工作 | `worker` service 常駐迴圈 | GKE **CronJob** |
+| 背景工作 | `worker` service 常駐迴圈 | GKE **Deployment**（同樣常駐迴圈，1 個 replica；advisory lock 防止重複執行，見 §10.3）。不用 CronJob：短命的 pod 抓不到指標，`last_success` 告警就無從觸發 |
 | DB migrations | 一次性 `migrate` service | 部署流程中先跑 migration **Job** |
 | 可觀測性 | 選用 compose profile：OTel Collector + Jaeger + Prometheus + Grafana | Managed Service for Prometheus、Cloud Trace、Cloud Logging |
 | Image registry | 本地 build | **Artifact Registry** |
@@ -1034,7 +1135,7 @@ stateDiagram-v2
    不採用 GCS 的 S3 相容模式，因為它需要 HMAC 金鑰，與 Workload Identity 無金鑰的做法衝突。
    **注意**：在 Workload Identity 下簽 GCS URL 要透過 IAM `signBlob`，服務帳號需要對自己有 `roles/iam.serviceAccountTokenCreator`。
 3. **presigned URL 的 host 要讓客戶端連得到**：本地服務在容器內用 `minio:9000` 存取 MinIO，但簽給 host 上客戶端的 URL 必須是 `localhost:9000`（簽章包含 host，簽完不能改）。因此 s3 實作分成「內部 endpoint」與「公開 endpoint」兩個設定，用公開 endpoint 建立的 client 簽 URL。
-4. **單一 binary、多角色**：`server api`、`server notify`、`server worker gc`、`server worker versions`、`server migrate up`。所有環境用同一個 image。
+4. **單一 binary、多角色**：`server api`、`server notify`、`server worker versions|gc|reconcile|all [--once]`、`server migrate up`。所有環境用同一個 image。
 5. **健康檢查與優雅關閉**：
    - `/healthz`（liveness，只檢查行程本身）、`/readyz`（readiness，檢查 DB / Redis 連得到）。
    - 收到 SIGTERM 後先標記 not ready，再停止接新請求、等進行中的請求完成。
@@ -1126,7 +1227,7 @@ flowchart LR
     subgraph GKE["GKE（regional, Autopilot）"]
         API[api Deployment<br/>+ Cloud SQL Proxy sidecar]
         NT[notify Deployment]
-        CJ[worker CronJobs<br/>GC / 版本清理 / 對帳]
+        CJ[worker Deployment<br/>GC / 版本清理 / 對帳]
         MJ[migrate Job]
     end
 
@@ -1213,10 +1314,11 @@ dropboxlike/
 │   ├── blockstore/        # Block Service
 │   ├── notify/            # Notification Service
 │   ├── auth/
-│   └── worker/            # GC、版本清理
+│   ├── metrics/           # Prometheus 指標定義（M5a）
+│   └── worker/            # GC、版本清理、對帳（M5a）
 ├── proto/                 # protobuf 定義
 ├── migrations/            # SQL migrations（goose，嵌入 server binary）
-├── web/                   # Web 前端
+├── web/                   # Web 前端（M5b：React + Vite SPA，build 結果 embed 進 api）
 ├── deploy/
 │   ├── compose.yaml       # 本地開發（§12.3）
 │   ├── k8s/
@@ -1243,7 +1345,8 @@ dropboxlike/
 | **M2：多裝置同步** | Journal、ListChanges、Notification、Watcher、三棵樹 Planner、daemon（§7.8）；因為 daemon 會傳播刪除，基本的衝突副本與大量刪除保護一併在 M2 實作 | 兩台裝置互相新增 / 修改 / 刪除 / 改名，P95 < 2 秒收斂 |
 | **M3：衝突與版本** | 衝突情境完整覆蓋、版本歷史、回收站（§6.7）、大量刪除的確認流程（§7.8）；`.syncignore` 與選擇性同步（§7.5、§7.7） | e2e 測試覆蓋 §6.4 所有衝突情境，零資料遺失；被忽略或未選取的檔案不上傳、不被刪除 |
 | **M4：分享資料夾** | shared namespace、掛載（§8.1）、權限、多 namespace 同步與訂閱（§8.4）、viewer 唯讀規劃 | 3 個用戶在共享資料夾協作，權限正確 |
-| **M5：Web 與營運** | Web 介面、裝置管理、GC worker、監控告警、admin CLI；客戶端頻寬限速、傳輸佇列持久化（§7） | 可上線的 beta 版 |
+| **M5a：營運** | 版本清理與 block GC worker、對帳（§10.3）、`journal_floor`（§5.3）、裝置管理與即時撤銷（§9.1）、取消分享（§8.1）、角色快取（§8.2）、Prometheus 指標與告警規則（§11.4）、admin CLI（§13.4） | worker 在 e2e 中清掉過期版本與 block 且不刪到任何仍被引用的內容；撤銷的裝置立即被拒；取消分享後 owner 不重傳、成員保留改過的檔案 |
+| **M5b：Web** | REST gateway（grpc-gateway）、Web 前端（React + Vite SPA，build 結果以 Go embed 由 api 提供，同一個 image）、邀請 / 接受流程、Device Authorization Grant、keychain；客戶端頻寬限速、傳輸佇列持久化（§7） | 可上線的 beta 版 |
 | **M6：上 GCP** | `gcs` BlobStore 實作、Terraform、Kustomize overlays、CI/CD、Cloud SQL / Memorystore 接線 | staging 環境在 GKE 上通過同一套 e2e 測試 |
 
 ### 13.3 測試策略
@@ -1252,6 +1355,21 @@ dropboxlike/
 - **性質測試（property-based）**：隨機產生多台客戶端的操作序列（含離線、亂序、斷線），驗證最終所有裝置收斂且無內容遺失。這是同步系統最重要的測試。
 - **故障注入**：在 e2e 環境中隨機殺掉服務、切斷網路、讓 Redis 失效。
 - **跨平台 CI**：Linux / macOS / Windows 三個平台執行客戶端測試。
+
+### 13.4 Admin CLI（M5a）
+
+`cmd/admin` 給營運人員在叢集內（或本地）使用，直接連資料庫（`DBX_DATABASE_URL`），需要時連 Redis 與物件儲存（同一組 `DBX_*` 變數）。不經過 gRPC API，也不受用戶權限限制，所以只放在營運環境。
+
+| 指令 | 用途 |
+|------|------|
+| `admin user show EMAIL` | 用戶 id、root namespace、配額與用量、裝置、所屬 namespace |
+| `admin user set-quota EMAIL SIZE` | 改配額（`500GiB`、`1TiB` 或位元組數） |
+| `admin user recompute-usage EMAIL` | 依 owner 的所有 namespace 中存在中檔案的最新版本重算 `used_bytes`（鎖住那些 namespace），修正漂移 |
+| `admin device revoke DEVICE_ID` | 撤銷裝置（同 §9.1，需要 Redis 才能即時生效） |
+| `admin ns show NS_ID` | 種類、owner、名稱、成員、項目數、`next_seq`、`journal_floor` |
+| `admin job versions\|gc\|reconcile` | 立即執行一次 worker 工作並印出統計 |
+
+輸出只有 id、email 與數字，不列檔名或路徑。
 
 ---
 

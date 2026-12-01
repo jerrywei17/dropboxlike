@@ -11,7 +11,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"dropboxlike/internal/access"
 	"dropboxlike/internal/auth"
 	"dropboxlike/internal/dbxpath"
 	dbxv1 "dropboxlike/proto/dbx/v1"
@@ -68,7 +67,7 @@ func (s *Service) ListRevisions(ctx context.Context, req *dbxv1.ListRevisionsReq
 		return nil, err
 	}
 	nsID := req.GetNsId()
-	if _, err := access.Check(ctx, s.DB, p.UserID, nsID, false); err != nil {
+	if _, err := s.checkRole(ctx, p.UserID, nsID, false); err != nil {
 		return nil, err
 	}
 	f, err := resolveFile(ctx, s.DB, nsID, req.GetFileId(), req.GetPath())
@@ -119,7 +118,7 @@ func (s *Service) ListDeleted(ctx context.Context, req *dbxv1.ListDeletedRequest
 		return nil, err
 	}
 	nsID := req.GetNsId()
-	if _, err := access.Check(ctx, s.DB, p.UserID, nsID, false); err != nil {
+	if _, err := s.checkRole(ctx, p.UserID, nsID, false); err != nil {
 		return nil, err
 	}
 	dir := dbxpath.Root
@@ -330,7 +329,7 @@ func (s *Service) RestoreRevision(ctx context.Context, req *dbxv1.RestoreRevisio
 		}
 	}
 	nsID := req.GetNsId()
-	if _, err := access.Check(ctx, s.DB, p.UserID, nsID, true); err != nil {
+	if _, err := s.checkRole(ctx, p.UserID, nsID, true); err != nil {
 		return nil, err
 	}
 

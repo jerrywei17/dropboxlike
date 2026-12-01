@@ -32,16 +32,30 @@ func (r Role) CanWrite() bool { return r == Owner || r == Editor }
 var errNoAccess = status.Error(codes.PermissionDenied, "no access to namespace")
 
 // Check returns the caller's role, or PermissionDenied if the user is not
-// a member, or if write is requested and the role is read-only.
-// TODO(M4): cache in Redis (TTL 60s, invalidated on membership change).
+// a member, or if write is requested and the role is read-only. It always
+// reads PostgreSQL; use it inside transactions. Request handlers use
+// Roles, which caches.
 func Check(ctx context.Context, q Querier, userID, nsID int64, write bool) (Role, error) {
+	r, err := lookup(ctx, q, userID, nsID)
+	if err != nil {
+		return "", err
+	}
+	return decide(r, write)
+}
+
+// lookup returns the role, or "" if the user is not a member.
+func lookup(ctx context.Context, q Querier, userID, nsID int64) (Role, error) {
 	var r Role
 	err := q.QueryRow(ctx, `SELECT role FROM namespace_members WHERE ns_id = $1 AND user_id = $2`, nsID, userID).Scan(&r)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", errNoAccess
+		return "", nil
 	}
-	if err != nil {
-		return "", err
+	return r, err
+}
+
+func decide(r Role, write bool) (Role, error) {
+	if r == "" {
+		return "", errNoAccess
 	}
 	if write && !r.CanWrite() {
 		return "", status.Error(codes.PermissionDenied, "namespace is read-only for this user")

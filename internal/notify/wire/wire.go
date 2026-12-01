@@ -19,6 +19,10 @@ const (
 // open the connection expires. Reconnect with a fresh token.
 const CloseTokenExpired = 4001
 
+// CloseDeviceRevoked is the close code sent when the device is revoked
+// (design.md §9.1). Reconnecting fails until the user logs in again.
+const CloseDeviceRevoked = 4003
+
 // Message is every message in either direction; unused fields are omitted.
 type Message struct {
 	Type      string  `json:"type"`

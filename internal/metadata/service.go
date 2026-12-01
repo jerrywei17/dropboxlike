@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -24,6 +25,7 @@ import (
 	"dropboxlike/internal/blockstore"
 	"dropboxlike/internal/chunker"
 	"dropboxlike/internal/dbxpath"
+	"dropboxlike/internal/metrics"
 	dbxv1 "dropboxlike/proto/dbx/v1"
 )
 
@@ -36,6 +38,16 @@ type Service struct {
 	Log    *slog.Logger
 	// Notify is told about committed writes; nil disables notifications.
 	Notify Notifier
+	// Roles caches namespace roles; nil reads PostgreSQL every time.
+	Roles *access.Roles
+}
+
+// checkRole is access.Check through the role cache.
+func (s *Service) checkRole(ctx context.Context, userID, nsID int64, write bool) (access.Role, error) {
+	if s.Roles != nil {
+		return s.Roles.Check(ctx, userID, nsID, write)
+	}
+	return access.Check(ctx, s.DB, userID, nsID, write)
 }
 
 func cleanPath(p string, allowRoot bool) (string, error) {
@@ -125,7 +137,18 @@ func decideCommit(ctx context.Context, q querier, nsID int64, path string, fileI
 var errBlocksGone = errors.New("blocks disappeared before commit")
 
 // CommitFile implements the two-phase upload of design.md §6.2.
-func (s *Service) CommitFile(ctx context.Context, req *dbxv1.CommitFileRequest) (*dbxv1.CommitFileResponse, error) {
+func (s *Service) CommitFile(ctx context.Context, req *dbxv1.CommitFileRequest) (out *dbxv1.CommitFileResponse, err error) {
+	var written int64 // the new revision, if one was written
+	defer func() {
+		if err != nil {
+			return
+		}
+		result := strings.ToLower(out.GetStatus().String())
+		if out.GetStatus() == dbxv1.CommitFileResponse_OK && written == 0 {
+			result = "noop"
+		}
+		metrics.Commits.WithLabelValues(result).Inc()
+	}()
 	p, err := auth.MustFromContext(ctx)
 	if err != nil {
 		return nil, err
@@ -153,7 +176,7 @@ func (s *Service) CommitFile(ctx context.Context, req *dbxv1.CommitFileRequest) 
 	}
 	contentHash := chunker.ContentHash(hashes)
 	nsID := req.GetNsId()
-	if _, err := access.Check(ctx, s.DB, p.UserID, nsID, true); err != nil {
+	if _, err := s.checkRole(ctx, p.UserID, nsID, true); err != nil {
 		return nil, err
 	}
 
@@ -190,7 +213,6 @@ func (s *Service) CommitFile(ctx context.Context, req *dbxv1.CommitFileRequest) 
 
 	// Phase 2: write the revision.
 	var resp *dbxv1.CommitFileResponse
-	var written int64
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		owner, err := lockNamespace(ctx, tx, nsID)
 		if err != nil {
@@ -216,6 +238,9 @@ func (s *Service) CommitFile(ctx context.Context, req *dbxv1.CommitFileRequest) 
 			dh := make([][]byte, len(distinct))
 			for i, r := range distinct {
 				dh[i] = r.Hash
+			}
+			if err := s.Blocks.VerifyAtRisk(ctx, tx, p.UserID, dh); err != nil {
+				return err
 			}
 			tag, err := tx.Exec(ctx, `
 				UPDATE blocks SET refcount = refcount + 1, state = 'committed', zero_since = NULL
@@ -266,7 +291,7 @@ func (s *Service) CommitFile(ctx context.Context, req *dbxv1.CommitFileRequest) 
 		s.Log.InfoContext(ctx, "file committed", "ns_id", nsID, "file_id", id, "rev", seq, "op", op, "blocks", len(refs))
 		return nil
 	})
-	if errors.Is(err, errBlocksGone) {
+	if errors.Is(err, errBlocksGone) || errors.Is(err, blockstore.ErrBlocksGone) {
 		// Rare race with GC: the next commit gets NEED_BLOCKS.
 		return nil, status.Error(codes.Aborted, "blocks changed during commit, retry")
 	}
@@ -309,7 +334,7 @@ func (s *Service) CreateFolder(ctx context.Context, req *dbxv1.CreateFolderReque
 		return nil, err
 	}
 	nsID := req.GetNsId()
-	if _, err := access.Check(ctx, s.DB, p.UserID, nsID, true); err != nil {
+	if _, err := s.checkRole(ctx, p.UserID, nsID, true); err != nil {
 		return nil, err
 	}
 	var resp *dbxv1.CreateFolderResponse
@@ -375,7 +400,7 @@ func (s *Service) ListFolder(req *dbxv1.ListFolderRequest, stream grpc.ServerStr
 		return err
 	}
 	nsID := req.GetNsId()
-	if _, err := access.Check(ctx, s.DB, p.UserID, nsID, false); err != nil {
+	if _, err := s.checkRole(ctx, p.UserID, nsID, false); err != nil {
 		return err
 	}
 	dirLower := dbxpath.Root
@@ -451,7 +476,7 @@ func (s *Service) MoveFile(ctx context.Context, req *dbxv1.MoveFileRequest) (*db
 		return nil, err
 	}
 	nsID := req.GetNsId()
-	if _, err := access.Check(ctx, s.DB, p.UserID, nsID, true); err != nil {
+	if _, err := s.checkRole(ctx, p.UserID, nsID, true); err != nil {
 		return nil, err
 	}
 	conflict := func(latest int64) *dbxv1.MoveFileResponse {
@@ -621,7 +646,7 @@ func (s *Service) DeleteFile(ctx context.Context, req *dbxv1.DeleteFileRequest) 
 		return nil, err
 	}
 	nsID := req.GetNsId()
-	if _, err := access.Check(ctx, s.DB, p.UserID, nsID, true); err != nil {
+	if _, err := s.checkRole(ctx, p.UserID, nsID, true); err != nil {
 		return nil, err
 	}
 	var resp *dbxv1.DeleteFileResponse

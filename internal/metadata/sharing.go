@@ -90,26 +90,9 @@ func (s *SharingService) mountAt(ctx context.Context, tx pgx.Tx, rootNS, mountNS
 			return uuid.Nil, "", 0, err
 		}
 	} else {
-		if name == "" {
-			name = fmt.Sprintf("shared-%d", mountNS)
-		}
-		for n := 1; ; n++ {
-			cand := name
-			if n > 1 {
-				cand = fmt.Sprintf("%s (%d)", name, n)
-			}
-			p, err := dbxpath.Join(dbxpath.Root, cand)
-			if err != nil {
-				return uuid.Nil, "", 0, status.Error(codes.Internal, "invalid shared folder name")
-			}
-			f, err := liveByPath(ctx, tx, rootNS, p)
-			if err != nil {
-				return uuid.Nil, "", 0, err
-			}
-			if f == nil {
-				path = p
-				break
-			}
+		var err error
+		if path, err = freeTopName(ctx, tx, rootNS, mountNS, name); err != nil {
+			return uuid.Nil, "", 0, err
 		}
 	}
 	seq, err := nextSeq(ctx, tx, rootNS)
@@ -126,6 +109,31 @@ func (s *SharingService) mountAt(ctx context.Context, tx pgx.Tx, rootNS, mountNS
 		return uuid.Nil, "", 0, err
 	}
 	return id, path, seq, nil
+}
+
+// freeTopName returns the first free "/name", "/name (2)"… in a root
+// namespace; an empty name becomes "shared-<ns>".
+func freeTopName(ctx context.Context, q querier, rootNS, ns int64, name string) (string, error) {
+	if name == "" {
+		name = fmt.Sprintf("shared-%d", ns)
+	}
+	for n := 1; ; n++ {
+		cand := name
+		if n > 1 {
+			cand = fmt.Sprintf("%s (%d)", name, n)
+		}
+		p, err := dbxpath.Join(dbxpath.Root, cand)
+		if err != nil {
+			return "", status.Error(codes.Internal, "invalid shared folder name")
+		}
+		f, err := liveByPath(ctx, q, rootNS, p)
+		if err != nil {
+			return "", err
+		}
+		if f == nil {
+			return p, nil
+		}
+	}
 }
 
 // unmountAll removes every mount point of mountNS from a root namespace,
@@ -347,7 +355,7 @@ func (s *SharingService) ListMembers(ctx context.Context, req *dbxv1.ListMembers
 	if err != nil {
 		return nil, err
 	}
-	if _, err := access.Check(ctx, s.M.DB, p.UserID, req.GetNsId(), false); err != nil {
+	if _, err := s.M.checkRole(ctx, p.UserID, req.GetNsId(), false); err != nil {
 		return nil, err
 	}
 	rows, err := s.M.DB.Query(ctx, `
@@ -427,6 +435,7 @@ func (s *SharingService) SetMember(ctx context.Context, req *dbxv1.SetMemberRequ
 	if err != nil {
 		return nil, err
 	}
+	s.M.Roles.Invalidate(ctx, nsID)
 	s.M.Log.InfoContext(ctx, "member set", "ns_id", nsID, "user_id", resp.UserId, "role", string(role), "added", resp.Added)
 	s.M.notify(ctx, memberRoot, seq)
 	return resp, nil
@@ -479,6 +488,7 @@ func (s *SharingService) RemoveMember(ctx context.Context, req *dbxv1.RemoveMemb
 	if err != nil {
 		return nil, err
 	}
+	s.M.Roles.Invalidate(ctx, nsID)
 	s.M.Log.InfoContext(ctx, "member removed", "ns_id", nsID, "user_id", target)
 	s.M.notify(ctx, memberRoot, seq)
 	return &dbxv1.RemoveMemberResponse{}, nil
@@ -536,5 +546,207 @@ func (s *SharingService) Mount(ctx context.Context, req *dbxv1.MountRequest) (*d
 	}
 	s.M.Log.InfoContext(ctx, "namespace mounted", "ns_id", rootNS, "shared_ns_id", nsID, "file_id", resp.FileId)
 	s.M.notify(ctx, rootNS, seq)
+	return resp, nil
+}
+
+// ------------------------------------------------------------------- Unshare
+
+// Unshare ends sharing (design.md §8.1): every other member is removed
+// with their mount point, and the namespace's entries, trash and
+// revisions move back into the owner's root namespace under the owner's
+// mount point, which turns back into a plain folder (or under a new
+// folder if the owner has no mount). file_ids do not change, so the
+// owner's devices hand their state back without transferring anything.
+func (s *SharingService) Unshare(ctx context.Context, req *dbxv1.UnshareRequest) (*dbxv1.UnshareResponse, error) {
+	p, err := auth.MustFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	nsID := req.GetNsId()
+	resp := &dbxv1.UnshareResponse{}
+	notify := map[int64]int64{} // root namespace → last seq written
+	err = pgx.BeginFunc(ctx, s.M.DB, func(tx pgx.Tx) error {
+		clear(notify)
+		n, _, err := lockShared(ctx, tx, nsID, p.UserID, true)
+		if err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `
+			SELECT m.user_id, u.root_ns_id FROM namespace_members m JOIN users u ON u.user_id = m.user_id
+			WHERE m.ns_id = $1 ORDER BY u.root_ns_id`, nsID)
+		if err != nil {
+			return err
+		}
+		type member struct{ user, root int64 }
+		members, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (member, error) {
+			var m member
+			return m, r.Scan(&m.user, &m.root)
+		})
+		if err != nil {
+			return err
+		}
+		var ownerRoot int64
+		for _, m := range members { // ascending root ns_id: the lock order
+			if _, err := lockNamespace(ctx, tx, m.root); err != nil {
+				return err
+			}
+			if m.user == n.owner {
+				ownerRoot = m.root
+			}
+		}
+		if ownerRoot == 0 {
+			return status.Error(codes.Internal, "owner is not a member")
+		}
+
+		// Every revision coming back keeps its rev, so the owner's root
+		// must allocate above all of them from now on.
+		if _, err := tx.Exec(ctx, `
+			UPDATE namespaces SET next_seq = greatest(next_seq, (SELECT next_seq FROM namespaces WHERE ns_id = $2))
+			WHERE ns_id = $1`, ownerRoot, nsID); err != nil {
+			return err
+		}
+
+		for _, m := range members {
+			if m.user == n.owner {
+				continue
+			}
+			last, err := unmountAll(ctx, tx, m.root, nsID)
+			if err != nil {
+				return err
+			}
+			if last > 0 {
+				notify[m.root] = last
+			}
+			resp.MembersRemoved++
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM namespace_members WHERE ns_id = $1`, nsID); err != nil {
+			return err
+		}
+
+		// The folder that receives the contents.
+		var dirID uuid.UUID
+		var dir string
+		err = tx.QueryRow(ctx, `
+			SELECT file_id, path FROM files WHERE ns_id = $1 AND mount_ns_id = $2 AND NOT is_deleted`, ownerRoot, nsID).
+			Scan(&dirID, &dir)
+		switch {
+		case err == nil:
+			seq, err := nextSeq(ctx, tx, ownerRoot)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `
+				UPDATE files SET mount_ns_id = NULL, latest_rev = $3 WHERE ns_id = $1 AND file_id = $2`,
+				ownerRoot, dirID, seq); err != nil {
+				return err
+			}
+			if err := appendJournal(ctx, tx, ownerRoot, seq, journalEntry{FileID: dirID, Op: "modify", Path: dir, Rev: &seq}); err != nil {
+				return err
+			}
+			notify[ownerRoot] = seq
+		case errors.Is(err, pgx.ErrNoRows):
+			if dir, err = freeTopName(ctx, tx, ownerRoot, nsID, n.name); err != nil {
+				return err
+			}
+			seq, err := nextSeq(ctx, tx, ownerRoot)
+			if err != nil {
+				return err
+			}
+			dirID = uuid.New()
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO files (ns_id, file_id, path, path_lower, is_dir, latest_rev)
+				VALUES ($1, $2, $3, $4, true, $5)`, ownerRoot, dirID, dir, dbxpath.Lower(dir), seq); err != nil {
+				return err
+			}
+			if err := appendJournal(ctx, tx, ownerRoot, seq, journalEntry{FileID: dirID, Op: "add", Path: dir, Rev: &seq}); err != nil {
+				return err
+			}
+			notify[ownerRoot] = seq
+		default:
+			return err
+		}
+		resp.Path, resp.FileId = dir, dirID.String()
+
+		var longest int
+		if err := tx.QueryRow(ctx, `SELECT coalesce(max(octet_length(path)), 0) FROM files WHERE ns_id = $1`, nsID).Scan(&longest); err != nil {
+			return err
+		}
+		if len(dir)+longest > dbxpath.MaxPathBytes {
+			return status.Error(codes.FailedPrecondition, "paths would get too long; move the shared folder closer to the root first")
+		}
+
+		// Delete batches get new ids from the owner's root, above every
+		// seq of either namespace, so they cannot collide with the root's
+		// own batches (design.md §6.7). Live rows can carry one too.
+		rows, err = tx.Query(ctx, `
+			SELECT DISTINCT deleted_seq FROM files WHERE ns_id = $1 AND deleted_seq IS NOT NULL ORDER BY 1`, nsID)
+		if err != nil {
+			return err
+		}
+		batches, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+		if err != nil {
+			return err
+		}
+		for _, b := range batches {
+			seq, err := nextSeq(ctx, tx, ownerRoot)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE files SET deleted_seq = $3 WHERE ns_id = $1 AND deleted_seq = $2`, nsID, b, seq); err != nil {
+				return err
+			}
+		}
+
+		// Move every row and revision; journal the live entries, parents first.
+		rows, err = tx.Query(ctx, `
+			SELECT file_id, path, coalesce(latest_rev, 0) FROM files
+			WHERE ns_id = $1 AND NOT is_deleted ORDER BY path_lower COLLATE "C"`, nsID)
+		if err != nil {
+			return err
+		}
+		type entry struct {
+			id   uuid.UUID
+			path string
+			rev  int64
+		}
+		live, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (entry, error) {
+			var e entry
+			return e, r.Scan(&e.id, &e.path, &e.rev)
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE files SET ns_id = $2, path = $3 || path, path_lower = $4 || path_lower WHERE ns_id = $1`,
+			nsID, ownerRoot, dir, dbxpath.Lower(dir)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE file_revisions SET ns_id = $2 WHERE ns_id = $1`, nsID, ownerRoot); err != nil {
+			return err
+		}
+		for _, e := range live {
+			seq, err := nextSeq(ctx, tx, ownerRoot)
+			if err != nil {
+				return err
+			}
+			rev := e.rev
+			if err := appendJournal(ctx, tx, ownerRoot, seq, journalEntry{FileID: e.id, Op: "add", Path: dir + e.path, Rev: &rev}); err != nil {
+				return err
+			}
+			notify[ownerRoot] = seq
+		}
+		resp.Moved = int32(len(live))
+		_, err = tx.Exec(ctx, `UPDATE namespaces SET unshared_at = now() WHERE ns_id = $1`, nsID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.M.Roles.Invalidate(ctx, nsID)
+	s.M.Log.InfoContext(ctx, "namespace unshared", "shared_ns_id", nsID, "file_id", resp.FileId,
+		"entries", resp.Moved, "members_removed", resp.MembersRemoved)
+	for root, seq := range notify {
+		s.M.notify(ctx, root, seq)
+	}
 	return resp, nil
 }

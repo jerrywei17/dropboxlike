@@ -1,0 +1,60 @@
+syntax = "proto3";
+
+package dbx.v1;
+
+option go_package = "dropboxlike/proto/dbx/v1;dbxv1";
+
+// AccountService shows the caller's account and manages their devices.
+// See docs/design.md §9.1.
+service AccountService {
+  // GetAccount returns the caller's email, quota and usage.
+  rpc GetAccount(GetAccountRequest) returns (Account);
+  // ListDevices lists the caller's devices, revoked ones included.
+  rpc ListDevices(ListDevicesRequest) returns (ListDevicesResponse);
+  // RevokeDevice signs one of the caller's devices out for good: its
+  // refresh tokens stop working, and its access tokens and notification
+  // connections are rejected right away. Revoking the calling device is
+  // logging out.
+  rpc RevokeDevice(RevokeDeviceRequest) returns (RevokeDeviceResponse);
+}
+
+message GetAccountRequest {}
+
+message Account {
+  int64 user_id = 1;
+  string email = 2;
+  int64 root_ns_id = 3;
+  int64 quota_bytes = 4;
+  int64 used_bytes = 5;
+  int64 created_unix_ms = 6;
+}
+
+message ListDevicesRequest {}
+
+message ListDevicesResponse {
+  // Oldest first.
+  repeated Device devices = 1;
+}
+
+message Device {
+  string device_id = 1;
+  string name = 2;
+  // windows | macos | linux | web
+  string platform = 3;
+  int64 created_unix_ms = 4;
+  // Last login or token refresh; 0 if unknown.
+  int64 last_seen_unix_ms = 5;
+  // 0 if not revoked.
+  int64 revoked_unix_ms = 6;
+  // The device making this request.
+  bool current = 7;
+}
+
+message RevokeDeviceRequest {
+  string device_id = 1;
+}
+
+message RevokeDeviceResponse {
+  // False if the device was already revoked.
+  bool revoked = 1;
+}

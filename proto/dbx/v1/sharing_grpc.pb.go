@@ -25,6 +25,7 @@ const (
 	SharingService_SetMember_FullMethodName      = "/dbx.v1.SharingService/SetMember"
 	SharingService_RemoveMember_FullMethodName   = "/dbx.v1.SharingService/RemoveMember"
 	SharingService_Mount_FullMethodName          = "/dbx.v1.SharingService/Mount"
+	SharingService_Unshare_FullMethodName        = "/dbx.v1.SharingService/Unshare"
 )
 
 // SharingServiceClient is the client API for SharingService service.
@@ -50,6 +51,10 @@ type SharingServiceClient interface {
 	RemoveMember(ctx context.Context, in *RemoveMemberRequest, opts ...grpc.CallOption) (*RemoveMemberResponse, error)
 	// Mount mounts a namespace the caller belongs to but has no mount of.
 	Mount(ctx context.Context, in *MountRequest, opts ...grpc.CallOption) (*MountResponse, error)
+	// Unshare ends sharing: every other member is removed and the contents,
+	// trash included, move back into the owner's root namespace with their
+	// file_ids. Owner only (design.md §8.1).
+	Unshare(ctx context.Context, in *UnshareRequest, opts ...grpc.CallOption) (*UnshareResponse, error)
 }
 
 type sharingServiceClient struct {
@@ -120,6 +125,16 @@ func (c *sharingServiceClient) Mount(ctx context.Context, in *MountRequest, opts
 	return out, nil
 }
 
+func (c *sharingServiceClient) Unshare(ctx context.Context, in *UnshareRequest, opts ...grpc.CallOption) (*UnshareResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UnshareResponse)
+	err := c.cc.Invoke(ctx, SharingService_Unshare_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SharingServiceServer is the server API for SharingService service.
 // All implementations must embed UnimplementedSharingServiceServer
 // for forward compatibility.
@@ -143,6 +158,10 @@ type SharingServiceServer interface {
 	RemoveMember(context.Context, *RemoveMemberRequest) (*RemoveMemberResponse, error)
 	// Mount mounts a namespace the caller belongs to but has no mount of.
 	Mount(context.Context, *MountRequest) (*MountResponse, error)
+	// Unshare ends sharing: every other member is removed and the contents,
+	// trash included, move back into the owner's root namespace with their
+	// file_ids. Owner only (design.md §8.1).
+	Unshare(context.Context, *UnshareRequest) (*UnshareResponse, error)
 	mustEmbedUnimplementedSharingServiceServer()
 }
 
@@ -170,6 +189,9 @@ func (UnimplementedSharingServiceServer) RemoveMember(context.Context, *RemoveMe
 }
 func (UnimplementedSharingServiceServer) Mount(context.Context, *MountRequest) (*MountResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Mount not implemented")
+}
+func (UnimplementedSharingServiceServer) Unshare(context.Context, *UnshareRequest) (*UnshareResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Unshare not implemented")
 }
 func (UnimplementedSharingServiceServer) mustEmbedUnimplementedSharingServiceServer() {}
 func (UnimplementedSharingServiceServer) testEmbeddedByValue()                        {}
@@ -300,6 +322,24 @@ func _SharingService_Mount_Handler(srv interface{}, ctx context.Context, dec fun
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SharingService_Unshare_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UnshareRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SharingServiceServer).Unshare(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SharingService_Unshare_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SharingServiceServer).Unshare(ctx, req.(*UnshareRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // SharingService_ServiceDesc is the grpc.ServiceDesc for SharingService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -330,6 +370,10 @@ var SharingService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Mount",
 			Handler:    _SharingService_Mount_Handler,
+		},
+		{
+			MethodName: "Unshare",
+			Handler:    _SharingService_Unshare_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

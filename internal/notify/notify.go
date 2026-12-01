@@ -16,11 +16,13 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
 	"dropboxlike/internal/access"
 	"dropboxlike/internal/auth"
+	"dropboxlike/internal/metrics"
 	"dropboxlike/internal/notify/wire"
 )
 
@@ -60,6 +62,9 @@ type Hub struct {
 	signer *auth.Signer
 	log    *slog.Logger
 	ps     *redis.PubSub
+
+	// Roles caches namespace roles; nil reads PostgreSQL every time.
+	Roles *access.Roles
 
 	mu      sync.Mutex
 	subs    map[int64]map[*conn]struct{}
@@ -131,13 +136,35 @@ func (h *Hub) dispatch(m *redis.Message) {
 func (h *Hub) closeAll(shutdown bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	reason := kickRedisDown
 	if shutdown {
 		h.closing = true
+		reason = kickShutdown
 	}
 	for c := range h.conns {
-		c.kick(shutdown)
+		c.kick(reason)
 	}
 }
+
+// KickDevice closes the connections of a revoked device with
+// wire.CloseDeviceRevoked (design.md §9.1).
+func (h *Hub) KickDevice(device uuid.UUID) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for c := range h.conns {
+		if c.device == device {
+			c.kick(kickRevoked)
+		}
+	}
+}
+
+type kickReason int
+
+const (
+	kickShutdown kickReason = iota + 1
+	kickRedisDown
+	kickRevoked
+)
 
 func (h *Hub) register(c *conn) bool {
 	h.mu.Lock()
@@ -147,6 +174,7 @@ func (h *Hub) register(c *conn) bool {
 	}
 	h.conns[c] = struct{}{}
 	h.wg.Add(1)
+	metrics.NotifyConnections.Inc()
 	return true
 }
 
@@ -154,6 +182,7 @@ func (h *Hub) unregister(c *conn) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.conns, c)
+	metrics.NotifyConnections.Dec()
 	var gone []string
 	for ns := range c.nss {
 		delete(h.subs[ns], c)
@@ -211,10 +240,10 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ws.SetReadLimit(64 << 10)
 	c := &conn{
-		ws: ws, user: p.UserID,
+		ws: ws, user: p.UserID, device: p.DeviceID,
 		pending: map[int64]int64{},
 		wake:    make(chan struct{}, 1),
-		kicked:  make(chan bool, 1),
+		kicked:  make(chan kickReason, 1),
 		nss:     map[int64]bool{},
 	}
 	if !h.register(c) {
@@ -238,26 +267,36 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-ctx.Done(): // the client went away or broke the protocol
+			metrics.NotifyDisconnects.WithLabelValues("client").Inc()
 			ws.CloseNow()
 			return
 		case <-expired.C:
+			metrics.NotifyDisconnects.WithLabelValues("token_expired").Inc()
 			ws.Close(wire.CloseTokenExpired, "access token expired")
 			return
-		case shutdown := <-c.kicked:
-			if shutdown {
+		case reason := <-c.kicked:
+			switch reason {
+			case kickShutdown:
+				metrics.NotifyDisconnects.WithLabelValues("shutdown").Inc()
 				_ = c.write(ctx, wire.Message{Type: wire.TypeReconnect})
 				ws.Close(websocket.StatusGoingAway, "server shutting down")
-			} else {
+			case kickRevoked:
+				metrics.NotifyDisconnects.WithLabelValues("revoked").Inc()
+				ws.Close(wire.CloseDeviceRevoked, "device signed out")
+			default:
+				metrics.NotifyDisconnects.WithLabelValues("redis_down").Inc()
 				ws.Close(websocket.StatusTryAgainLater, "notifications unavailable")
 			}
 			return
 		case <-ping.C:
 			if c.write(ctx, wire.Message{Type: wire.TypePing}) != nil {
+				metrics.NotifyDisconnects.WithLabelValues("write_failed").Inc()
 				return
 			}
 		case <-c.wake:
 			for _, m := range c.take() {
 				if c.write(ctx, m) != nil {
+					metrics.NotifyDisconnects.WithLabelValues("write_failed").Inc()
 					return
 				}
 			}
@@ -294,7 +333,11 @@ func (h *Hub) read(ctx context.Context, c *conn) {
 }
 
 func (h *Hub) subscribeOne(ctx context.Context, c *conn, ns int64) error {
-	if _, err := access.Check(ctx, h.db, c.user, ns, false); err != nil {
+	check := func() (access.Role, error) { return access.Check(ctx, h.db, c.user, ns, false) }
+	if h.Roles != nil {
+		check = func() (access.Role, error) { return h.Roles.Check(ctx, c.user, ns, false) }
+	}
+	if _, err := check(); err != nil {
 		c.postError(ns, "no access to namespace")
 		return nil
 	}
@@ -312,15 +355,16 @@ func (h *Hub) subscribeOne(ctx context.Context, c *conn, ns int64) error {
 
 // conn is one client connection. The handler goroutine is its only writer.
 type conn struct {
-	ws   *websocket.Conn
-	user int64
-	nss  map[int64]bool // guarded by Hub.mu
+	ws     *websocket.Conn
+	user   int64
+	device uuid.UUID
+	nss    map[int64]bool // guarded by Hub.mu
 
 	mu      sync.Mutex
 	pending map[int64]int64 // ns → newest seq not yet sent
 	errs    []wire.Message
 	wake    chan struct{}
-	kicked  chan bool
+	kicked  chan kickReason
 }
 
 func (c *conn) post(ns, seq int64) {
@@ -346,9 +390,9 @@ func (c *conn) signal() {
 	}
 }
 
-func (c *conn) kick(shutdown bool) {
+func (c *conn) kick(reason kickReason) {
 	select {
-	case c.kicked <- shutdown:
+	case c.kicked <- reason:
 	default:
 	}
 }
@@ -374,5 +418,9 @@ func (c *conn) write(ctx context.Context, m wire.Message) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
-	return c.ws.Write(ctx, websocket.MessageText, b)
+	if err := c.ws.Write(ctx, websocket.MessageText, b); err != nil {
+		return err
+	}
+	metrics.NotifyMessages.WithLabelValues(m.Type).Inc()
+	return nil
 }
