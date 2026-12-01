@@ -2,7 +2,7 @@
 // plus the one-shot commands of M1.
 //
 //	client [--config-dir DIR] register --email E [--server HOST:PORT]
-//	client [--config-dir DIR] login --email E [--server HOST:PORT] [--notify URL] [--device-name N]
+//	client [--config-dir DIR] login [--server HOST:PORT] [--notify URL] [--device-name N] [--password --email E]
 //	client [--config-dir DIR] whoami
 //	client [--config-dir DIR] sync [--once] LOCAL_DIR
 //	client [--config-dir DIR] status
@@ -13,12 +13,16 @@
 //	client [--config-dir DIR] share REMOTE_DIR | shares | members SHARED_DIR
 //	client [--config-dir DIR] invite [--role R] SHARED_DIR EMAIL | remove-member SHARED_DIR EMAIL
 //	client [--config-dir DIR] leave SHARED_DIR | mount NS_ID [REMOTE_PATH] | unshare SHARED_DIR
+//	client [--config-dir DIR] invites | accept NS_ID [REMOTE_PATH] | decline NS_ID
+//	client [--config-dir DIR] limits [--up RATE] [--down RATE]
 //	client [--config-dir DIR] account | devices | revoke-device DEVICE_ID | logout
 //	client [--config-dir DIR] upload LOCAL_DIR [REMOTE_DIR]
 //	client [--config-dir DIR] download REMOTE_DIR LOCAL_DIR
 //	client [--config-dir DIR] ls [-r] [REMOTE_PATH]
 //
-// Passwords are read from DBX_PASSWORD or prompted for.
+// login approves the device in the browser (Device Authorization Grant,
+// design.md §9.2); with --password, or DBX_PASSWORD set, it takes the
+// password instead, read from DBX_PASSWORD or prompted for.
 package main
 
 import (
@@ -30,6 +34,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -38,6 +43,8 @@ import (
 	"time"
 
 	"golang.org/x/term"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"dropboxlike/internal/localdb"
 	"dropboxlike/internal/logging"
@@ -56,7 +63,10 @@ const usage = `usage: client [--config-dir DIR] <command> [args]
 
 commands:
   register --email E [--server HOST:PORT] [--tls]
-  login --email E [--server HOST:PORT] [--tls] [--notify URL] [--device-name NAME]
+  login [--server HOST:PORT] [--tls] [--notify URL] [--device-name NAME]
+        [--no-browser] [--token-store auto|keychain|file]
+                                      approve this device in the web app
+  login --password --email E [...]    log in with the password instead
   whoami
   account                             email, quota and usage
   devices                             list your devices
@@ -65,6 +75,8 @@ commands:
   sync [--once] LOCAL_DIR             keep LOCAL_DIR in sync with your files
                                       (--once: until settled, then exit)
   status                              sync state of this config directory
+  limits [--up RATE] [--down RATE]    bandwidth limits of the sync daemon, e.g.
+                                      5MB or 500KB per second; 0 = unlimited
   approve-deletes                     allow a paused mass delete
   reject-deletes                      keep a paused mass delete's entries on the
                                       server and download them back instead
@@ -79,8 +91,11 @@ commands:
   shares                              list shared folders you belong to
   members SHARED_DIR                  list a shared folder's members
   invite [--role editor|viewer] SHARED_DIR EMAIL
-                                      add a member (or change their role)
-  remove-member SHARED_DIR EMAIL      remove a member (owner only)
+                                      invite a member (or change their role)
+  remove-member SHARED_DIR EMAIL      remove a member or withdraw an invitation
+  invites                             invitations to shared folders
+  accept NS_ID [REMOTE_PATH]          join a shared folder you were invited to
+  decline NS_ID                       decline an invitation
   leave SHARED_DIR                    leave a shared folder
   mount NS_ID [REMOTE_PATH]           mount a shared folder again
   unshare SHARED_DIR                  stop sharing (owner): members are removed,
@@ -90,7 +105,7 @@ commands:
   ls [-r] [REMOTE_PATH]
   version
 
-The password is read from DBX_PASSWORD, or prompted for.
+Passwords are read from DBX_PASSWORD, or prompted for.
 `
 
 type usageError string
@@ -151,7 +166,15 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	case "sync":
 		return a.sync(ctx, rest)
 	case "status":
-		return a.status(rest)
+		return a.status(ctx, rest)
+	case "limits":
+		return a.limits(rest)
+	case "invites":
+		return a.invites(ctx, rest)
+	case "accept":
+		return a.answerInvite(ctx, rest, true)
+	case "decline":
+		return a.answerInvite(ctx, rest, false)
 	case "approve-deletes":
 		return a.decideDeletes(rest, true)
 	case "reject-deletes":
@@ -253,48 +276,146 @@ func (a *app) register(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(a.stdout, "registered user %d; now run `client login --email %s`\n", resp.GetUserId(), *email)
+	fmt.Fprintf(a.stdout, "registered user %d; now run `client login` (or `client login --password --email %s`)\n", resp.GetUserId(), *email)
 	return nil
 }
 
 func (a *app) login(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
-	email := fs.String("email", "", "account email")
+	usePassword := fs.Bool("password", false, "log in with email and password instead of approving in the browser")
+	email := fs.String("email", "", "account email (with --password)")
 	host, _ := os.Hostname()
 	device := fs.String("device-name", host, "name of this device, shown in conflict copies")
 	server, useTLS := serverFlags(fs)
 	notifyURL := fs.String("notify", "", "notify service URL (default: ws[s]://SERVER_HOST:8081)")
+	noBrowser := fs.Bool("no-browser", false, "only print the approval link")
+	tokenStore := fs.String("token-store", "auto", "where the tokens are kept: auto (the OS keychain if there is one), keychain or file")
 	if err := parse(fs, args); err != nil {
 		return err
 	}
 	if *notifyURL == "" {
 		*notifyURL = defaultNotifyURL(*server, *useTLS)
 	}
-	if *email == "" {
-		return usageError("login: --email is required")
+	if os.Getenv("DBX_PASSWORD") != "" {
+		*usePassword = true
 	}
-	pw, err := a.password("Password: ")
-	if err != nil {
-		return err
+	if *usePassword && *email == "" {
+		return usageError("login: --email is required with --password")
+	}
+	switch *tokenStore {
+	case "auto", clientapi.TokenStoreKeychain, clientapi.TokenStoreFile:
+	default:
+		return usageError("login: --token-store must be auto, keychain or file")
 	}
 	conn, err := clientapi.Dial(*server, *useTLS, nil)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	resp, err := dbxv1.NewAuthServiceClient(conn).Login(ctx, &dbxv1.LoginRequest{
-		Email: *email, Password: pw, DeviceName: *device, Platform: platform(),
-	})
+	authc := dbxv1.NewAuthServiceClient(conn)
+	var resp *dbxv1.TokenResponse
+	if *usePassword {
+		pw, err := a.password("Password: ")
+		if err != nil {
+			return err
+		}
+		resp, err = authc.Login(ctx, &dbxv1.LoginRequest{
+			Email: *email, Password: pw, DeviceName: *device, Platform: platform(),
+		})
+		if err != nil {
+			return err
+		}
+	} else if resp, err = a.deviceLogin(ctx, authc, *device, !*noBrowser); err != nil {
+		return err
+	}
+	// A device from an earlier login of this config directory is replaced;
+	// forget its keychain entry too.
+	_ = clientapi.DeleteCredentials(a.configDir)
+	cred := &clientapi.Credentials{Server: *server, TLS: *useTLS, NotifyURL: *notifyURL, DeviceName: *device}
+	cred.FromToken(resp)
+	store, err := clientapi.SaveNewCredentials(a.configDir, cred, *tokenStore)
 	if err != nil {
 		return err
 	}
-	cred := &clientapi.Credentials{Server: *server, TLS: *useTLS, NotifyURL: *notifyURL, DeviceName: *device}
-	cred.FromToken(resp)
-	if err := clientapi.SaveCredentials(a.configDir, cred); err != nil {
-		return err
-	}
 	fmt.Fprintf(a.stdout, "logged in as user %d, device %s\n", resp.GetUserId(), resp.GetDeviceId())
+	if store == clientapi.TokenStoreFile && *tokenStore == "auto" {
+		fmt.Fprintf(a.stderr, "no OS keychain available: the token is kept in %s (readable only by you)\n",
+			filepath.Join(a.configDir, "credentials.json"))
+	}
 	return nil
+}
+
+// deviceLogin runs the Device Authorization Grant (design.md §9.2): the
+// user approves this device in the web app; no password is typed here.
+func (a *app) deviceLogin(ctx context.Context, authc dbxv1.AuthServiceClient, device string, browser bool) (*dbxv1.TokenResponse, error) {
+	start, err := authc.StartDeviceAuth(ctx, &dbxv1.StartDeviceAuthRequest{DeviceName: device, Platform: platform()})
+	if err != nil {
+		return nil, err
+	}
+	link := start.GetVerificationUriComplete()
+	if strings.HasPrefix(link, "http://") || strings.HasPrefix(link, "https://") {
+		fmt.Fprintf(a.stdout, "To log in, open %s\nand check that it shows the code %s.\n", link, start.GetUserCode())
+		if browser {
+			_ = openBrowser(link)
+		}
+	} else {
+		fmt.Fprintf(a.stdout, "To log in, open %s in the web app and enter the code %s.\n", start.GetVerificationUri(), start.GetUserCode())
+	}
+	fmt.Fprintf(a.stdout, "Waiting for approval (the code expires in %d minutes)...\n", start.GetExpiresIn()/60)
+
+	interval := time.Duration(max(start.GetInterval(), 1)) * time.Second
+	deadline := time.Now().Add(time.Duration(start.GetExpiresIn()) * time.Second)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(interval):
+		}
+		r, err := authc.PollDeviceAuth(ctx, &dbxv1.PollDeviceAuthRequest{DeviceCode: start.GetDeviceCode()})
+		switch status.Code(err) {
+		case codes.OK:
+		case codes.PermissionDenied:
+			return nil, errors.New("the login was denied in the web app")
+		case codes.NotFound:
+			return nil, errors.New("the code expired; run `client login` again")
+		case codes.Unavailable:
+			if time.Now().After(deadline) {
+				return nil, err
+			}
+			continue // the server is restarting; keep waiting
+		default:
+			return nil, err
+		}
+		switch r.GetStatus() {
+		case dbxv1.PollDeviceAuthResponse_APPROVED:
+			return r.GetToken(), nil
+		case dbxv1.PollDeviceAuthResponse_SLOW_DOWN:
+			interval += 5 * time.Second
+		}
+		if time.Now().After(deadline) {
+			return nil, errors.New("the code expired; run `client login` again")
+		}
+	}
+}
+
+// openBrowser opens url in the user's browser, if it can.
+func openBrowser(url string) error {
+	var cmds [][]string
+	switch runtime.GOOS {
+	case "darwin":
+		cmds = [][]string{{"open", url}}
+	case "windows":
+		cmds = [][]string{{"rundll32", "url.dll,FileProtocolHandler", url}}
+	default:
+		cmds = [][]string{{"xdg-open", url}, {"wslview", url}}
+	}
+	var err error
+	for _, c := range cmds {
+		if err = exec.Command(c[0], c[1:]...).Start(); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 // defaultNotifyURL assumes the notify role on port 8081 of the API host,
@@ -330,7 +451,11 @@ func (a *app) whoami(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(a.stdout, "user %d, device %s, root namespace %d, server %s\n", c.UserID, c.DeviceID, c.RootNSID, c.Server)
+	store := c.TokenStore
+	if store == "" {
+		store = clientapi.TokenStoreFile
+	}
+	fmt.Fprintf(a.stdout, "user %d, device %s, root namespace %d, server %s, token in %s\n", c.UserID, c.DeviceID, c.RootNSID, c.Server, store)
 	return nil
 }
 
@@ -359,7 +484,7 @@ func (a *app) upload(ctx context.Context, args []string) error {
 	defer conn.Close()
 	u := &transfer.Uploader{
 		Meta:     dbxv1.NewMetadataServiceClient(conn),
-		HTTP:     transfer.NewHTTPClient(),
+		HTTP:     a.oneShotHTTP(),
 		NS:       sess.Credentials().RootNSID,
 		Parallel: *par,
 		Stats:    &transfer.Stats{},
@@ -390,7 +515,7 @@ func (a *app) download(ctx context.Context, args []string) error {
 	d := &transfer.Downloader{
 		Meta:     dbxv1.NewMetadataServiceClient(conn),
 		Blocks:   dbxv1.NewBlockServiceClient(conn),
-		HTTP:     transfer.NewHTTPClient(),
+		HTTP:     a.oneShotHTTP(),
 		NS:       sess.Credentials().RootNSID,
 		Parallel: *par,
 		Stats:    &transfer.Stats{},
@@ -553,16 +678,19 @@ func (a *app) sync(ctx context.Context, args []string) error {
 	if device == "" {
 		device, _ = os.Hostname()
 	}
+	limits := transfer.NewLimits()
+	applyLimits(db, limits, log)
 	syncer := &syncengine.Syncer{
 		Root: root, ConfigDir: a.configDir, DB: db,
 		Meta: dbxv1.NewMetadataServiceClient(conn), Blocks: dbxv1.NewBlockServiceClient(conn),
 		Sharing: dbxv1.NewSharingServiceClient(conn),
-		HTTP:    transfer.NewHTTPClient(), NS: cred.RootNSID, Device: device, Log: log,
+		HTTP:    transfer.NewLimitedHTTPClient(limits), NS: cred.RootNSID, Device: device, Log: log,
 	}
 	if err := syncer.Prepare(); err != nil {
 		return err
 	}
 	defer syncer.Close()
+	a.mentionInvites(ctx, conn)
 
 	if *once {
 		for round := 0; round < 100; round++ {
@@ -596,6 +724,18 @@ func (a *app) sync(ctx context.Context, args []string) error {
 	go func() { _ = w.Run(ctx, wake.Wake) }()
 	go syncengine.FollowNotifications(ctx, sess, syncer.Cursors, wake, log)
 	go syncengine.WatchControl(ctx, db, wake)
+	go func() { // `client limits` takes effect within seconds
+		t := time.NewTicker(syncengine.ControlPoll)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				applyLimits(db, limits, log)
+			}
+		}
+	}()
 
 	fmt.Fprintf(a.stdout, "syncing %s (Ctrl-C to stop)\n", root)
 	idle := false
@@ -620,7 +760,7 @@ func (a *app) reportRound(res syncengine.Result) {
 	}
 }
 
-func (a *app) status(args []string) error {
+func (a *app) status(ctx context.Context, args []string) error {
 	if len(args) != 0 {
 		return usageError("status takes no arguments")
 	}
@@ -639,7 +779,14 @@ func (a *app) status(args []string) error {
 	}
 	fmt.Fprintf(a.stdout, "sync root:      %s\nnamespace:      %s\ncursor:         %s\nsynced entries: %s\n",
 		st[localdb.KeySyncRoot], st[localdb.KeyNS], st[localdb.KeyCursor], st["synced_entries"])
+	if up, down := readLimits(db); up > 0 || down > 0 {
+		fmt.Fprintf(a.stdout, "bandwidth:      up %s, down %s\n", rateText(up), rateText(down))
+	}
 	a.printStatusDetails(st)
+	if _, conn, err := clientapi.Connect(a.configDir); err == nil {
+		a.mentionInvites(ctx, conn)
+		conn.Close()
+	}
 	mounts, err := a.mountDBs(db)
 	if err != nil {
 		return err

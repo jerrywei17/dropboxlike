@@ -69,10 +69,7 @@ func (u *Uploader) UploadTree(ctx context.Context, localRoot, remoteRoot string)
 	if u.Stats == nil {
 		u.Stats = &Stats{}
 	}
-	par := u.Parallel
-	if par <= 0 {
-		par = DefaultUploadParallel
-	}
+	par := u.parallel()
 	remoteRoot, err := dbxpath.Clean(remoteRoot)
 	if err != nil {
 		return err
@@ -215,10 +212,7 @@ func (u *Uploader) Commit(ctx context.Context, h Hashed, remotePath, fileID stri
 	if u.Stats == nil {
 		u.Stats = &Stats{}
 	}
-	par := u.Parallel
-	if par <= 0 {
-		par = DefaultUploadParallel
-	}
+	par := u.parallel()
 	return u.commit(ctx, h, remotePath, fileID, parentRev, make(chan struct{}, par))
 }
 

@@ -36,10 +36,7 @@ func (d *Downloader) DownloadTree(ctx context.Context, remoteRoot, localRoot str
 	if d.Stats == nil {
 		d.Stats = &Stats{}
 	}
-	par := d.Parallel
-	if par <= 0 {
-		par = DefaultDownloadParallel
-	}
+	par := d.parallel()
 	remoteRoot, err := dbxpath.Clean(remoteRoot)
 	if err != nil {
 		return err
@@ -150,10 +147,7 @@ func (d *Downloader) Fetch(ctx context.Context, e *dbxv1.FileEntry, tmpDir strin
 	if d.Stats == nil {
 		d.Stats = &Stats{}
 	}
-	par := d.Parallel
-	if par <= 0 {
-		par = DefaultDownloadParallel
-	}
+	par := d.parallel()
 	return d.fetchFile(ctx, e, tmpDir, make(chan struct{}, par))
 }
 
@@ -170,7 +164,10 @@ func (d *Downloader) fetchFile(ctx context.Context, e *dbxv1.FileEntry, tmpDir s
 			os.Remove(tmpName)
 		}
 	}()
-	if err := d.fill(ctx, f, e, slots); err != nil {
+	if err := f.Truncate(e.GetSize()); err != nil {
+		return "", err
+	}
+	if err := d.fill(ctx, f, e, slots, nil, nil); err != nil {
 		return "", err
 	}
 	if err := f.Sync(); err != nil {
@@ -209,28 +206,38 @@ func matchesLocal(target string, e *dbxv1.FileEntry) (bool, error) {
 	return false, errors.New("a different local file exists, not overwritten")
 }
 
-// fill downloads every block of e into f at its offset. Blocks repeated in
-// the blocklist are fetched once and written at each offset.
-func (d *Downloader) fill(ctx context.Context, f *os.File, e *dbxv1.FileEntry, slots chan struct{}) error {
-	if err := f.Truncate(e.GetSize()); err != nil {
-		return err
-	}
-	type place struct{ offsets []int64 }
-	offsets := map[string]*place{}
-	var order []*dbxv1.BlockRef
+// layout maps each distinct block of e to its offsets in the file, in
+// blocklist order.
+func layout(e *dbxv1.FileEntry) (order []*dbxv1.BlockRef, offsets map[string][]int64, err error) {
+	offsets = map[string][]int64{}
 	var off int64
 	for _, b := range e.GetBlocks() {
-		p, ok := offsets[string(b.GetHash())]
-		if !ok {
-			p = &place{}
-			offsets[string(b.GetHash())] = p
+		k := string(b.GetHash())
+		if _, ok := offsets[k]; !ok {
 			order = append(order, b)
 		}
-		p.offsets = append(p.offsets, off)
+		offsets[k] = append(offsets[k], off)
 		off += b.GetSize()
 	}
 	if off != e.GetSize() {
-		return errors.New("server listing has inconsistent block sizes")
+		return nil, nil, errors.New("server listing has inconsistent block sizes")
+	}
+	return order, offsets, nil
+}
+
+// fill downloads the blocks of e not in skip into f, sized already, at
+// their offsets. Blocks repeated in the blocklist are fetched once and
+// written at each offset; done (if set) is called after each.
+func (d *Downloader) fill(ctx context.Context, f *os.File, e *dbxv1.FileEntry, slots chan struct{}, skip map[string]bool, done func(hash []byte)) error {
+	all, offsets, err := layout(e)
+	if err != nil {
+		return err
+	}
+	order := all[:0:0]
+	for _, b := range all {
+		if !skip[string(b.GetHash())] {
+			order = append(order, b)
+		}
 	}
 
 	for start := 0; start < len(order); start += blockstore.MaxURLsPerCall {
@@ -252,12 +259,15 @@ func (d *Downloader) fill(ctx context.Context, f *os.File, e *dbxv1.FileEntry, s
 				if err != nil {
 					return err
 				}
-				for _, o := range offsets[string(b.GetHash())].offsets {
+				for _, o := range offsets[string(b.GetHash())] {
 					if _, err := f.WriteAt(data, o); err != nil {
 						return err
 					}
 				}
 				d.Stats.Bytes.Add(b.GetSize())
+				if done != nil {
+					done(b.GetHash())
+				}
 				return nil
 			})
 		}

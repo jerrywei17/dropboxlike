@@ -47,6 +47,9 @@ type Config struct {
 	// WebOrigins are the host patterns (e.g. www.example.com,
 	// localhost:5173) whose pages may open notify WebSockets.
 	WebOrigins []string
+	// WebURL is the web app's public URL (http:// or https://); device
+	// authorization links point at it (design.md §9.2).
+	WebURL string
 }
 
 // Blob configures the object store behind the BlobStore interface.
@@ -127,6 +130,10 @@ func LoadFrom(lookup func(string) (string, bool)) (*Config, error) {
 		OTelEndpoint:      get("DBX_OTEL_ENDPOINT", ""),
 		WebNotifyURL:      get("DBX_WEB_NOTIFY_URL", ""),
 		WebOrigins:        splitList(get("DBX_WEB_ORIGINS", "")),
+		WebURL:            strings.TrimRight(get("DBX_WEB_URL", ""), "/"),
+	}
+	if u := c.WebURL; u != "" && !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+		return nil, fmt.Errorf("DBX_WEB_URL: want an http:// or https:// URL, got %q", u)
 	}
 	if u := c.WebNotifyURL; u != "" && !strings.HasPrefix(u, "ws://") && !strings.HasPrefix(u, "wss://") {
 		return nil, fmt.Errorf("DBX_WEB_NOTIFY_URL: want a ws:// or wss:// URL, got %q", u)

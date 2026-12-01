@@ -19,9 +19,11 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	AuthService_Register_FullMethodName = "/dbx.v1.AuthService/Register"
-	AuthService_Login_FullMethodName    = "/dbx.v1.AuthService/Login"
-	AuthService_Refresh_FullMethodName  = "/dbx.v1.AuthService/Refresh"
+	AuthService_Register_FullMethodName        = "/dbx.v1.AuthService/Register"
+	AuthService_Login_FullMethodName           = "/dbx.v1.AuthService/Login"
+	AuthService_Refresh_FullMethodName         = "/dbx.v1.AuthService/Refresh"
+	AuthService_StartDeviceAuth_FullMethodName = "/dbx.v1.AuthService/StartDeviceAuth"
+	AuthService_PollDeviceAuth_FullMethodName  = "/dbx.v1.AuthService/PollDeviceAuth"
 )
 
 // AuthServiceClient is the client API for AuthService service.
@@ -36,6 +38,12 @@ type AuthServiceClient interface {
 	Login(ctx context.Context, in *LoginRequest, opts ...grpc.CallOption) (*TokenResponse, error)
 	// Refresh rotates the refresh token: the old one stops working.
 	Refresh(ctx context.Context, in *RefreshRequest, opts ...grpc.CallOption) (*TokenResponse, error)
+	// StartDeviceAuth begins an OAuth2 Device Authorization Grant: the user
+	// approves the device in the web app with user_code (design.md §9.2).
+	StartDeviceAuth(ctx context.Context, in *StartDeviceAuthRequest, opts ...grpc.CallOption) (*StartDeviceAuthResponse, error)
+	// PollDeviceAuth returns the tokens once the user approved. Denied:
+	// PERMISSION_DENIED. Expired, unknown or already used: NOT_FOUND.
+	PollDeviceAuth(ctx context.Context, in *PollDeviceAuthRequest, opts ...grpc.CallOption) (*PollDeviceAuthResponse, error)
 }
 
 type authServiceClient struct {
@@ -76,6 +84,26 @@ func (c *authServiceClient) Refresh(ctx context.Context, in *RefreshRequest, opt
 	return out, nil
 }
 
+func (c *authServiceClient) StartDeviceAuth(ctx context.Context, in *StartDeviceAuthRequest, opts ...grpc.CallOption) (*StartDeviceAuthResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StartDeviceAuthResponse)
+	err := c.cc.Invoke(ctx, AuthService_StartDeviceAuth_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *authServiceClient) PollDeviceAuth(ctx context.Context, in *PollDeviceAuthRequest, opts ...grpc.CallOption) (*PollDeviceAuthResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PollDeviceAuthResponse)
+	err := c.cc.Invoke(ctx, AuthService_PollDeviceAuth_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AuthServiceServer is the server API for AuthService service.
 // All implementations must embed UnimplementedAuthServiceServer
 // for forward compatibility.
@@ -88,6 +116,12 @@ type AuthServiceServer interface {
 	Login(context.Context, *LoginRequest) (*TokenResponse, error)
 	// Refresh rotates the refresh token: the old one stops working.
 	Refresh(context.Context, *RefreshRequest) (*TokenResponse, error)
+	// StartDeviceAuth begins an OAuth2 Device Authorization Grant: the user
+	// approves the device in the web app with user_code (design.md §9.2).
+	StartDeviceAuth(context.Context, *StartDeviceAuthRequest) (*StartDeviceAuthResponse, error)
+	// PollDeviceAuth returns the tokens once the user approved. Denied:
+	// PERMISSION_DENIED. Expired, unknown or already used: NOT_FOUND.
+	PollDeviceAuth(context.Context, *PollDeviceAuthRequest) (*PollDeviceAuthResponse, error)
 	mustEmbedUnimplementedAuthServiceServer()
 }
 
@@ -106,6 +140,12 @@ func (UnimplementedAuthServiceServer) Login(context.Context, *LoginRequest) (*To
 }
 func (UnimplementedAuthServiceServer) Refresh(context.Context, *RefreshRequest) (*TokenResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Refresh not implemented")
+}
+func (UnimplementedAuthServiceServer) StartDeviceAuth(context.Context, *StartDeviceAuthRequest) (*StartDeviceAuthResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method StartDeviceAuth not implemented")
+}
+func (UnimplementedAuthServiceServer) PollDeviceAuth(context.Context, *PollDeviceAuthRequest) (*PollDeviceAuthResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PollDeviceAuth not implemented")
 }
 func (UnimplementedAuthServiceServer) mustEmbedUnimplementedAuthServiceServer() {}
 func (UnimplementedAuthServiceServer) testEmbeddedByValue()                     {}
@@ -182,6 +222,42 @@ func _AuthService_Refresh_Handler(srv interface{}, ctx context.Context, dec func
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AuthService_StartDeviceAuth_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StartDeviceAuthRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AuthServiceServer).StartDeviceAuth(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AuthService_StartDeviceAuth_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AuthServiceServer).StartDeviceAuth(ctx, req.(*StartDeviceAuthRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AuthService_PollDeviceAuth_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PollDeviceAuthRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AuthServiceServer).PollDeviceAuth(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AuthService_PollDeviceAuth_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AuthServiceServer).PollDeviceAuth(ctx, req.(*PollDeviceAuthRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // AuthService_ServiceDesc is the grpc.ServiceDesc for AuthService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -200,6 +276,14 @@ var AuthService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Refresh",
 			Handler:    _AuthService_Refresh_Handler,
+		},
+		{
+			MethodName: "StartDeviceAuth",
+			Handler:    _AuthService_StartDeviceAuth_Handler,
+		},
+		{
+			MethodName: "PollDeviceAuth",
+			Handler:    _AuthService_PollDeviceAuth_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

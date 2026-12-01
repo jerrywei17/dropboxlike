@@ -21,6 +21,58 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type PollDeviceAuthResponse_Status int32
+
+const (
+	// Not approved yet; poll again after the interval.
+	PollDeviceAuthResponse_PENDING PollDeviceAuthResponse_Status = 0
+	// Polled too early: add 5 seconds to the interval.
+	PollDeviceAuthResponse_SLOW_DOWN PollDeviceAuthResponse_Status = 1
+	// token is set.
+	PollDeviceAuthResponse_APPROVED PollDeviceAuthResponse_Status = 2
+)
+
+// Enum value maps for PollDeviceAuthResponse_Status.
+var (
+	PollDeviceAuthResponse_Status_name = map[int32]string{
+		0: "PENDING",
+		1: "SLOW_DOWN",
+		2: "APPROVED",
+	}
+	PollDeviceAuthResponse_Status_value = map[string]int32{
+		"PENDING":   0,
+		"SLOW_DOWN": 1,
+		"APPROVED":  2,
+	}
+)
+
+func (x PollDeviceAuthResponse_Status) Enum() *PollDeviceAuthResponse_Status {
+	p := new(PollDeviceAuthResponse_Status)
+	*p = x
+	return p
+}
+
+func (x PollDeviceAuthResponse_Status) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (PollDeviceAuthResponse_Status) Descriptor() protoreflect.EnumDescriptor {
+	return file_dbx_v1_auth_proto_enumTypes[0].Descriptor()
+}
+
+func (PollDeviceAuthResponse_Status) Type() protoreflect.EnumType {
+	return &file_dbx_v1_auth_proto_enumTypes[0]
+}
+
+func (x PollDeviceAuthResponse_Status) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use PollDeviceAuthResponse_Status.Descriptor instead.
+func (PollDeviceAuthResponse_Status) EnumDescriptor() ([]byte, []int) {
+	return file_dbx_v1_auth_proto_rawDescGZIP(), []int{6, 0}
+}
+
 type RegisterRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Email         string                 `protobuf:"bytes,1,opt,name=email,proto3" json:"email,omitempty"`
@@ -195,6 +247,246 @@ func (x *LoginRequest) GetPlatform() string {
 	return ""
 }
 
+type StartDeviceAuthRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// As in LoginRequest; the device is created when the user approves.
+	DeviceName    string `protobuf:"bytes,1,opt,name=device_name,json=deviceName,proto3" json:"device_name,omitempty"`
+	Platform      string `protobuf:"bytes,2,opt,name=platform,proto3" json:"platform,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StartDeviceAuthRequest) Reset() {
+	*x = StartDeviceAuthRequest{}
+	mi := &file_dbx_v1_auth_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StartDeviceAuthRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StartDeviceAuthRequest) ProtoMessage() {}
+
+func (x *StartDeviceAuthRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_auth_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StartDeviceAuthRequest.ProtoReflect.Descriptor instead.
+func (*StartDeviceAuthRequest) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_auth_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *StartDeviceAuthRequest) GetDeviceName() string {
+	if x != nil {
+		return x.DeviceName
+	}
+	return ""
+}
+
+func (x *StartDeviceAuthRequest) GetPlatform() string {
+	if x != nil {
+		return x.Platform
+	}
+	return ""
+}
+
+type StartDeviceAuthResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Secret: only this client knows it. Send it to PollDeviceAuth.
+	DeviceCode string `protobuf:"bytes,1,opt,name=device_code,json=deviceCode,proto3" json:"device_code,omitempty"`
+	// For the user to type, e.g. "BCDF-GHJK".
+	UserCode string `protobuf:"bytes,2,opt,name=user_code,json=userCode,proto3" json:"user_code,omitempty"`
+	// The web page that approves devices; only a path if the server does
+	// not know its public URL.
+	VerificationUri string `protobuf:"bytes,3,opt,name=verification_uri,json=verificationUri,proto3" json:"verification_uri,omitempty"`
+	// verification_uri with the code filled in.
+	VerificationUriComplete string `protobuf:"bytes,4,opt,name=verification_uri_complete,json=verificationUriComplete,proto3" json:"verification_uri_complete,omitempty"`
+	// Seconds until the codes expire.
+	ExpiresIn int32 `protobuf:"varint,5,opt,name=expires_in,json=expiresIn,proto3" json:"expires_in,omitempty"`
+	// Minimum seconds between polls.
+	Interval      int32 `protobuf:"varint,6,opt,name=interval,proto3" json:"interval,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StartDeviceAuthResponse) Reset() {
+	*x = StartDeviceAuthResponse{}
+	mi := &file_dbx_v1_auth_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StartDeviceAuthResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StartDeviceAuthResponse) ProtoMessage() {}
+
+func (x *StartDeviceAuthResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_auth_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StartDeviceAuthResponse.ProtoReflect.Descriptor instead.
+func (*StartDeviceAuthResponse) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_auth_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *StartDeviceAuthResponse) GetDeviceCode() string {
+	if x != nil {
+		return x.DeviceCode
+	}
+	return ""
+}
+
+func (x *StartDeviceAuthResponse) GetUserCode() string {
+	if x != nil {
+		return x.UserCode
+	}
+	return ""
+}
+
+func (x *StartDeviceAuthResponse) GetVerificationUri() string {
+	if x != nil {
+		return x.VerificationUri
+	}
+	return ""
+}
+
+func (x *StartDeviceAuthResponse) GetVerificationUriComplete() string {
+	if x != nil {
+		return x.VerificationUriComplete
+	}
+	return ""
+}
+
+func (x *StartDeviceAuthResponse) GetExpiresIn() int32 {
+	if x != nil {
+		return x.ExpiresIn
+	}
+	return 0
+}
+
+func (x *StartDeviceAuthResponse) GetInterval() int32 {
+	if x != nil {
+		return x.Interval
+	}
+	return 0
+}
+
+type PollDeviceAuthRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	DeviceCode    string                 `protobuf:"bytes,1,opt,name=device_code,json=deviceCode,proto3" json:"device_code,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PollDeviceAuthRequest) Reset() {
+	*x = PollDeviceAuthRequest{}
+	mi := &file_dbx_v1_auth_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PollDeviceAuthRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PollDeviceAuthRequest) ProtoMessage() {}
+
+func (x *PollDeviceAuthRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_auth_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PollDeviceAuthRequest.ProtoReflect.Descriptor instead.
+func (*PollDeviceAuthRequest) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_auth_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *PollDeviceAuthRequest) GetDeviceCode() string {
+	if x != nil {
+		return x.DeviceCode
+	}
+	return ""
+}
+
+type PollDeviceAuthResponse struct {
+	state         protoimpl.MessageState        `protogen:"open.v1"`
+	Status        PollDeviceAuthResponse_Status `protobuf:"varint,1,opt,name=status,proto3,enum=dbx.v1.PollDeviceAuthResponse_Status" json:"status,omitempty"`
+	Token         *TokenResponse                `protobuf:"bytes,2,opt,name=token,proto3" json:"token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PollDeviceAuthResponse) Reset() {
+	*x = PollDeviceAuthResponse{}
+	mi := &file_dbx_v1_auth_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PollDeviceAuthResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PollDeviceAuthResponse) ProtoMessage() {}
+
+func (x *PollDeviceAuthResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_auth_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PollDeviceAuthResponse.ProtoReflect.Descriptor instead.
+func (*PollDeviceAuthResponse) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_auth_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *PollDeviceAuthResponse) GetStatus() PollDeviceAuthResponse_Status {
+	if x != nil {
+		return x.Status
+	}
+	return PollDeviceAuthResponse_PENDING
+}
+
+func (x *PollDeviceAuthResponse) GetToken() *TokenResponse {
+	if x != nil {
+		return x.Token
+	}
+	return nil
+}
+
 type RefreshRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RefreshToken  string                 `protobuf:"bytes,1,opt,name=refresh_token,json=refreshToken,proto3" json:"refresh_token,omitempty"`
@@ -204,7 +496,7 @@ type RefreshRequest struct {
 
 func (x *RefreshRequest) Reset() {
 	*x = RefreshRequest{}
-	mi := &file_dbx_v1_auth_proto_msgTypes[3]
+	mi := &file_dbx_v1_auth_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -216,7 +508,7 @@ func (x *RefreshRequest) String() string {
 func (*RefreshRequest) ProtoMessage() {}
 
 func (x *RefreshRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_dbx_v1_auth_proto_msgTypes[3]
+	mi := &file_dbx_v1_auth_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -229,7 +521,7 @@ func (x *RefreshRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RefreshRequest.ProtoReflect.Descriptor instead.
 func (*RefreshRequest) Descriptor() ([]byte, []int) {
-	return file_dbx_v1_auth_proto_rawDescGZIP(), []int{3}
+	return file_dbx_v1_auth_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *RefreshRequest) GetRefreshToken() string {
@@ -255,7 +547,7 @@ type TokenResponse struct {
 
 func (x *TokenResponse) Reset() {
 	*x = TokenResponse{}
-	mi := &file_dbx_v1_auth_proto_msgTypes[4]
+	mi := &file_dbx_v1_auth_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -267,7 +559,7 @@ func (x *TokenResponse) String() string {
 func (*TokenResponse) ProtoMessage() {}
 
 func (x *TokenResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_dbx_v1_auth_proto_msgTypes[4]
+	mi := &file_dbx_v1_auth_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -280,7 +572,7 @@ func (x *TokenResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TokenResponse.ProtoReflect.Descriptor instead.
 func (*TokenResponse) Descriptor() ([]byte, []int) {
-	return file_dbx_v1_auth_proto_rawDescGZIP(), []int{4}
+	return file_dbx_v1_auth_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *TokenResponse) GetAccessToken() string {
@@ -342,7 +634,30 @@ const file_dbx_v1_auth_proto_rawDesc = "" +
 	"\bpassword\x18\x02 \x01(\tR\bpassword\x12\x1f\n" +
 	"\vdevice_name\x18\x03 \x01(\tR\n" +
 	"deviceName\x12\x1a\n" +
-	"\bplatform\x18\x04 \x01(\tR\bplatform\"5\n" +
+	"\bplatform\x18\x04 \x01(\tR\bplatform\"U\n" +
+	"\x16StartDeviceAuthRequest\x12\x1f\n" +
+	"\vdevice_name\x18\x01 \x01(\tR\n" +
+	"deviceName\x12\x1a\n" +
+	"\bplatform\x18\x02 \x01(\tR\bplatform\"\xf9\x01\n" +
+	"\x17StartDeviceAuthResponse\x12\x1f\n" +
+	"\vdevice_code\x18\x01 \x01(\tR\n" +
+	"deviceCode\x12\x1b\n" +
+	"\tuser_code\x18\x02 \x01(\tR\buserCode\x12)\n" +
+	"\x10verification_uri\x18\x03 \x01(\tR\x0fverificationUri\x12:\n" +
+	"\x19verification_uri_complete\x18\x04 \x01(\tR\x17verificationUriComplete\x12\x1d\n" +
+	"\n" +
+	"expires_in\x18\x05 \x01(\x05R\texpiresIn\x12\x1a\n" +
+	"\binterval\x18\x06 \x01(\x05R\binterval\"8\n" +
+	"\x15PollDeviceAuthRequest\x12\x1f\n" +
+	"\vdevice_code\x18\x01 \x01(\tR\n" +
+	"deviceCode\"\xb8\x01\n" +
+	"\x16PollDeviceAuthResponse\x12=\n" +
+	"\x06status\x18\x01 \x01(\x0e2%.dbx.v1.PollDeviceAuthResponse.StatusR\x06status\x12+\n" +
+	"\x05token\x18\x02 \x01(\v2\x15.dbx.v1.TokenResponseR\x05token\"2\n" +
+	"\x06Status\x12\v\n" +
+	"\aPENDING\x10\x00\x12\r\n" +
+	"\tSLOW_DOWN\x10\x01\x12\f\n" +
+	"\bAPPROVED\x10\x02\"5\n" +
 	"\x0eRefreshRequest\x12#\n" +
 	"\rrefresh_token\x18\x01 \x01(\tR\frefreshToken\"\xdb\x01\n" +
 	"\rTokenResponse\x12!\n" +
@@ -352,11 +667,13 @@ const file_dbx_v1_auth_proto_rawDesc = "" +
 	"\auser_id\x18\x04 \x01(\x03R\x06userId\x12\x1c\n" +
 	"\n" +
 	"root_ns_id\x18\x05 \x01(\x03R\brootNsId\x12\x1b\n" +
-	"\tdevice_id\x18\x06 \x01(\tR\bdeviceId2\xbc\x01\n" +
+	"\tdevice_id\x18\x06 \x01(\tR\bdeviceId2\xe1\x02\n" +
 	"\vAuthService\x12=\n" +
 	"\bRegister\x12\x17.dbx.v1.RegisterRequest\x1a\x18.dbx.v1.RegisterResponse\x124\n" +
 	"\x05Login\x12\x14.dbx.v1.LoginRequest\x1a\x15.dbx.v1.TokenResponse\x128\n" +
-	"\aRefresh\x12\x16.dbx.v1.RefreshRequest\x1a\x15.dbx.v1.TokenResponseB Z\x1edropboxlike/proto/dbx/v1;dbxv1b\x06proto3"
+	"\aRefresh\x12\x16.dbx.v1.RefreshRequest\x1a\x15.dbx.v1.TokenResponse\x12R\n" +
+	"\x0fStartDeviceAuth\x12\x1e.dbx.v1.StartDeviceAuthRequest\x1a\x1f.dbx.v1.StartDeviceAuthResponse\x12O\n" +
+	"\x0ePollDeviceAuth\x12\x1d.dbx.v1.PollDeviceAuthRequest\x1a\x1e.dbx.v1.PollDeviceAuthResponseB Z\x1edropboxlike/proto/dbx/v1;dbxv1b\x06proto3"
 
 var (
 	file_dbx_v1_auth_proto_rawDescOnce sync.Once
@@ -370,26 +687,38 @@ func file_dbx_v1_auth_proto_rawDescGZIP() []byte {
 	return file_dbx_v1_auth_proto_rawDescData
 }
 
-var file_dbx_v1_auth_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_dbx_v1_auth_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_dbx_v1_auth_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_dbx_v1_auth_proto_goTypes = []any{
-	(*RegisterRequest)(nil),  // 0: dbx.v1.RegisterRequest
-	(*RegisterResponse)(nil), // 1: dbx.v1.RegisterResponse
-	(*LoginRequest)(nil),     // 2: dbx.v1.LoginRequest
-	(*RefreshRequest)(nil),   // 3: dbx.v1.RefreshRequest
-	(*TokenResponse)(nil),    // 4: dbx.v1.TokenResponse
+	(PollDeviceAuthResponse_Status)(0), // 0: dbx.v1.PollDeviceAuthResponse.Status
+	(*RegisterRequest)(nil),            // 1: dbx.v1.RegisterRequest
+	(*RegisterResponse)(nil),           // 2: dbx.v1.RegisterResponse
+	(*LoginRequest)(nil),               // 3: dbx.v1.LoginRequest
+	(*StartDeviceAuthRequest)(nil),     // 4: dbx.v1.StartDeviceAuthRequest
+	(*StartDeviceAuthResponse)(nil),    // 5: dbx.v1.StartDeviceAuthResponse
+	(*PollDeviceAuthRequest)(nil),      // 6: dbx.v1.PollDeviceAuthRequest
+	(*PollDeviceAuthResponse)(nil),     // 7: dbx.v1.PollDeviceAuthResponse
+	(*RefreshRequest)(nil),             // 8: dbx.v1.RefreshRequest
+	(*TokenResponse)(nil),              // 9: dbx.v1.TokenResponse
 }
 var file_dbx_v1_auth_proto_depIdxs = []int32{
-	0, // 0: dbx.v1.AuthService.Register:input_type -> dbx.v1.RegisterRequest
-	2, // 1: dbx.v1.AuthService.Login:input_type -> dbx.v1.LoginRequest
-	3, // 2: dbx.v1.AuthService.Refresh:input_type -> dbx.v1.RefreshRequest
-	1, // 3: dbx.v1.AuthService.Register:output_type -> dbx.v1.RegisterResponse
-	4, // 4: dbx.v1.AuthService.Login:output_type -> dbx.v1.TokenResponse
-	4, // 5: dbx.v1.AuthService.Refresh:output_type -> dbx.v1.TokenResponse
-	3, // [3:6] is the sub-list for method output_type
-	0, // [0:3] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	0, // 0: dbx.v1.PollDeviceAuthResponse.status:type_name -> dbx.v1.PollDeviceAuthResponse.Status
+	9, // 1: dbx.v1.PollDeviceAuthResponse.token:type_name -> dbx.v1.TokenResponse
+	1, // 2: dbx.v1.AuthService.Register:input_type -> dbx.v1.RegisterRequest
+	3, // 3: dbx.v1.AuthService.Login:input_type -> dbx.v1.LoginRequest
+	8, // 4: dbx.v1.AuthService.Refresh:input_type -> dbx.v1.RefreshRequest
+	4, // 5: dbx.v1.AuthService.StartDeviceAuth:input_type -> dbx.v1.StartDeviceAuthRequest
+	6, // 6: dbx.v1.AuthService.PollDeviceAuth:input_type -> dbx.v1.PollDeviceAuthRequest
+	2, // 7: dbx.v1.AuthService.Register:output_type -> dbx.v1.RegisterResponse
+	9, // 8: dbx.v1.AuthService.Login:output_type -> dbx.v1.TokenResponse
+	9, // 9: dbx.v1.AuthService.Refresh:output_type -> dbx.v1.TokenResponse
+	5, // 10: dbx.v1.AuthService.StartDeviceAuth:output_type -> dbx.v1.StartDeviceAuthResponse
+	7, // 11: dbx.v1.AuthService.PollDeviceAuth:output_type -> dbx.v1.PollDeviceAuthResponse
+	7, // [7:12] is the sub-list for method output_type
+	2, // [2:7] is the sub-list for method input_type
+	2, // [2:2] is the sub-list for extension type_name
+	2, // [2:2] is the sub-list for extension extendee
+	0, // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_dbx_v1_auth_proto_init() }
@@ -402,13 +731,14 @@ func file_dbx_v1_auth_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_dbx_v1_auth_proto_rawDesc), len(file_dbx_v1_auth_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   5,
+			NumEnums:      1,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_dbx_v1_auth_proto_goTypes,
 		DependencyIndexes: file_dbx_v1_auth_proto_depIdxs,
+		EnumInfos:         file_dbx_v1_auth_proto_enumTypes,
 		MessageInfos:      file_dbx_v1_auth_proto_msgTypes,
 	}.Build()
 	File_dbx_v1_auth_proto = out.File

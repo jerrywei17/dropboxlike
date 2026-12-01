@@ -14,6 +14,12 @@ export const namespacesQuery = () =>
 
 export const devicesQuery = () => queryOptions({ queryKey: qk.devices, queryFn: accountApi.devices })
 
+export const invitesQuery = () => queryOptions({ queryKey: qk.invites, queryFn: sharingApi.invites })
+
+/** Not retried: an unknown code is an answer, not a failure. */
+export const deviceAuthQuery = (code: string) =>
+  queryOptions({ queryKey: qk.deviceAuth(code), queryFn: () => accountApi.deviceAuth(code), retry: false, staleTime: 0 })
+
 export const webConfigQuery = () =>
   queryOptions({
     queryKey: qk.webConfig,

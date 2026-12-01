@@ -16,7 +16,33 @@ service AccountService {
   // connections are rejected right away. Revoking the calling device is
   // logging out.
   rpc RevokeDevice(RevokeDeviceRequest) returns (RevokeDeviceResponse);
+  // GetDeviceAuth shows which device asks for access with a user code of
+  // the Device Authorization Grant (design.md §9.2).
+  rpc GetDeviceAuth(GetDeviceAuthRequest) returns (DeviceAuthInfo);
+  // ApproveDeviceAuth approves (or denies) that device for the caller's
+  // account.
+  rpc ApproveDeviceAuth(ApproveDeviceAuthRequest) returns (ApproveDeviceAuthResponse);
 }
+
+message GetDeviceAuthRequest {
+  // Case and "-" do not matter.
+  string user_code = 1;
+}
+
+message DeviceAuthInfo {
+  string device_name = 1;
+  string platform = 2;
+  int64 created_unix_ms = 3;
+  int64 expires_unix_ms = 4;
+}
+
+message ApproveDeviceAuthRequest {
+  string user_code = 1;
+  // False denies.
+  bool approve = 2;
+}
+
+message ApproveDeviceAuthResponse {}
 
 message GetAccountRequest {}
 

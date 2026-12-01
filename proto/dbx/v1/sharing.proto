@@ -15,11 +15,13 @@ service SharingService {
   rpc ListNamespaces(ListNamespacesRequest) returns (ListNamespacesResponse);
   // ListMembers lists the members of a namespace the caller belongs to.
   rpc ListMembers(ListMembersRequest) returns (ListMembersResponse);
-  // SetMember adds a member (mounted right away) or changes a role.
+  // SetMember changes a member's role, or invites a user who is not a
+  // member yet: they become one only by accepting (design.md §8.1).
   // Owner only.
   rpc SetMember(SetMemberRequest) returns (SetMemberResponse);
-  // RemoveMember removes a member and their mount. The owner removes
-  // others; any other member may remove themselves (leave).
+  // RemoveMember removes a member and their mount, or withdraws an
+  // invitation. The owner removes others; any other member may remove
+  // themselves (leave).
   rpc RemoveMember(RemoveMemberRequest) returns (RemoveMemberResponse);
   // Mount mounts a namespace the caller belongs to but has no mount of.
   rpc Mount(MountRequest) returns (MountResponse);
@@ -27,6 +29,13 @@ service SharingService {
   // trash included, move back into the owner's root namespace with their
   // file_ids. Owner only (design.md §8.1).
   rpc Unshare(UnshareRequest) returns (UnshareResponse);
+  // ListInvites lists the invitations the caller has not answered yet.
+  rpc ListInvites(ListInvitesRequest) returns (ListInvitesResponse);
+  // AcceptInvite makes the caller a member and mounts the namespace, at
+  // path or (empty) at the first free "/<name>", "/<name> (n)".
+  rpc AcceptInvite(AcceptInviteRequest) returns (MountResponse);
+  // DeclineInvite drops an invitation; the owner may invite again.
+  rpc DeclineInvite(DeclineInviteRequest) returns (DeclineInviteResponse);
 }
 
 message ShareFolderRequest {
@@ -72,6 +81,8 @@ message Member {
   int64 user_id = 1;
   string email = 2;
   string role = 3;
+  // Invited but has not accepted yet: not a member, no access.
+  bool pending = 4;
 }
 
 message ListMembersResponse {
@@ -87,15 +98,18 @@ message SetMemberRequest {
 
 message SetMemberResponse {
   int64 user_id = 1;
-  // False if only the role changed.
+  // Always false since invitations (M5c): new members are invited.
   bool added = 2;
-  // Where the new member's mount is, in their root namespace.
+  // The member's mount in their root namespace, if any.
   string mount_path = 3;
+  // An invitation was created or its role updated.
+  bool invited = 4;
 }
 
 message RemoveMemberRequest {
   int64 ns_id = 1;
-  // Empty: the caller leaves.
+  // Empty: the caller leaves. A user who is only invited: the invitation
+  // is withdrawn.
   string email = 2;
 }
 
@@ -128,3 +142,32 @@ message UnshareResponse {
   // Members removed, the owner not counted.
   int32 members_removed = 4;
 }
+
+message ListInvitesRequest {}
+
+message Invite {
+  int64 ns_id = 1;
+  // The shared folder's name.
+  string name = 2;
+  // editor | viewer
+  string role = 3;
+  string owner_email = 4;
+  int64 created_unix_ms = 5;
+}
+
+message ListInvitesResponse {
+  // Newest first.
+  repeated Invite invites = 1;
+}
+
+message AcceptInviteRequest {
+  int64 ns_id = 1;
+  // Where to mount, as in MountRequest.
+  string path = 2;
+}
+
+message DeclineInviteRequest {
+  int64 ns_id = 1;
+}
+
+message DeclineInviteResponse {}

@@ -2,7 +2,7 @@
 
 | 項目 | 內容 |
 |------|------|
-| 狀態 | 草稿 v0.4（M1–M5a 決定事項已併入，M5b 見 §7.9） |
+| 狀態 | 草稿 v0.5（M1–M5b 決定事項已併入，M5c 見 §7.6、§8.1、§9.2、§9.3） |
 | 日期 | 2026-12-01 |
 | 目標規模 | 中型多用戶（數千～數萬用戶，可水平擴展） |
 | 技術棧 | Go（伺服器與客戶端）、PostgreSQL、Redis、S3 相容物件儲存 |
@@ -218,6 +218,9 @@ erDiagram
     users ||--|| namespaces : "root namespace"
     namespaces ||--o{ namespace_members : has
     users ||--o{ namespace_members : joins
+    namespaces ||--o{ namespace_invites : "pending invites"
+    users ||--o{ namespace_invites : "is invited"
+    users ||--o{ device_authorizations : approves
     namespaces ||--o{ files : contains
     files ||--o{ file_revisions : has
     namespaces ||--o{ journal : logs
@@ -276,6 +279,32 @@ CREATE TABLE namespace_members (
     PRIMARY KEY (ns_id, user_id)           -- 掛載點是成員 root namespace 中的 files 列（§8.1）
 );
 CREATE INDEX namespace_members_user ON namespace_members (user_id);
+
+-- 待處理的分享邀請（M5c，§8.1）。不是成員資格：角色檢查只看 namespace_members，
+-- 所以邀請不會給任何存取權
+CREATE TABLE namespace_invites (
+    ns_id          BIGINT NOT NULL REFERENCES namespaces,
+    user_id        BIGINT NOT NULL REFERENCES users,       -- 被邀請者
+    role           TEXT NOT NULL,                          -- 'editor' | 'viewer'
+    invited_by     BIGINT NOT NULL REFERENCES users,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (ns_id, user_id)
+);
+CREATE INDEX namespace_invites_user ON namespace_invites (user_id);
+
+-- OAuth2 Device Authorization Grant（M5c，§9.2）。device_code 只存 SHA-256
+CREATE TABLE device_authorizations (
+    device_code_hash BYTEA PRIMARY KEY,
+    user_code      TEXT NOT NULL UNIQUE,   -- 例如 'BCDF-GHJK'，存不含 '-' 的大寫
+    device_name    TEXT NOT NULL,
+    platform       TEXT NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at     TIMESTAMPTZ NOT NULL,   -- 建立後 10 分鐘
+    last_poll_at   TIMESTAMPTZ,
+    approved_by    BIGINT REFERENCES users,
+    denied_at      TIMESTAMPTZ,
+    device_id      UUID                    -- 換發 token 後填入；之後不能再換
+);
 
 -- 以 ns_id 做 hash 分區（PostgreSQL declarative partitioning）
 CREATE TABLE files (
@@ -467,7 +496,22 @@ service AuthService {   // 不需 access token
   rpc Register(RegisterRequest) returns (RegisterResponse);  // email + password → user_id
   rpc Login(LoginRequest)       returns (TokenResponse);     // email + password + 裝置名稱 / 平台 → 建立 device
   rpc Refresh(RefreshRequest)   returns (TokenResponse);     // 輪換 refresh token
+  rpc StartDeviceAuth(StartDeviceAuthRequest) returns (StartDeviceAuthResponse); // M5c，§9.2：裝置名稱 / 平台 → device_code + user_code
+  rpc PollDeviceAuth(PollDeviceAuthRequest)   returns (PollDeviceAuthResponse);  // M5c：核准後回 TokenResponse
 }
+message StartDeviceAuthResponse {
+  string device_code = 1;               // 秘密，只有客戶端知道
+  string user_code   = 2;               // 給人輸入，如 BCDF-GHJK
+  string verification_uri = 3;          // <DBX_WEB_URL>/device
+  string verification_uri_complete = 4; // 帶 ?code=
+  int32  expires_in = 5;                // 秒（600）
+  int32  interval   = 6;                // 最短輪詢間隔（秒，5）
+}
+message PollDeviceAuthResponse {
+  enum Status { PENDING = 0; SLOW_DOWN = 1; APPROVED = 2; }
+  Status status = 1;
+  TokenResponse token = 2;              // APPROVED 時
+}                                       // 被拒絕 → PermissionDenied；過期、不存在或已換發過 → NotFound
 message TokenResponse {
   string access_token  = 1;  // JWT (HS256)，15 分鐘
   string refresh_token = 2;  // 不透明隨機字串，90 天
@@ -494,10 +538,13 @@ service SharingService {   // M4，§8.1
   rpc ShareFolder(ShareFolderRequest) returns (ShareFolderResponse);       // root 中的資料夾 → shared namespace + 掛載點
   rpc ListNamespaces(ListNamespacesRequest) returns (ListNamespacesResponse); // 自己所屬的 namespace、角色、掛載點
   rpc ListMembers(ListMembersRequest) returns (ListMembersResponse);
-  rpc SetMember(SetMemberRequest) returns (SetMemberResponse);             // owner：新增成員（自動掛載）或改角色
+  rpc SetMember(SetMemberRequest) returns (SetMemberResponse);             // owner：邀請新成員（M5c，對方接受才掛載）或改角色
   rpc RemoveMember(RemoveMemberRequest) returns (RemoveMemberResponse);    // owner 移除他人；email 空白 = 自己離開
   rpc Mount(MountRequest) returns (MountResponse);                         // 重新掛載
   rpc Unshare(UnshareRequest) returns (UnshareResponse);                   // M5a，owner：取消分享，內容搬回自己的 root（§8.1）
+  rpc ListInvites(ListInvitesRequest) returns (ListInvitesResponse);       // M5c：自己收到的待處理邀請
+  rpc AcceptInvite(AcceptInviteRequest) returns (MountResponse);           // M5c：成為成員並掛載（path 同 Mount）
+  rpc DeclineInvite(DeclineInviteRequest) returns (DeclineInviteResponse); // M5c
 }
 message ShareFolderRequest  { string path = 1; }                           // 自己 root namespace 中的路徑
 message ShareFolderResponse { int64 ns_id = 1; string mount_file_id = 2; int32 moved = 3; }
@@ -509,20 +556,28 @@ message NamespaceInfo {
 message ListNamespacesResponse { repeated NamespaceInfo namespaces = 1; }
 message ListMembersRequest  { int64 ns_id = 1; }
 message ListMembersResponse { repeated Member members = 1; }
-message Member { int64 user_id = 1; string email = 2; string role = 3; }
+message Member { int64 user_id = 1; string email = 2; string role = 3; bool pending = 4; } // pending：邀請中（M5c）
 message SetMemberRequest  { int64 ns_id = 1; string email = 2; string role = 3; }  // role: editor | viewer
-message SetMemberResponse { int64 user_id = 1; bool added = 2; string mount_path = 3; }
+message SetMemberResponse { int64 user_id = 1; bool added = 2; string mount_path = 3; bool invited = 4; } // M5c：added 一律 false，新成員改為 invited
 message RemoveMemberRequest  { int64 ns_id = 1; string email = 2; }
 message MountRequest  { int64 ns_id = 1; string path = 2; }               // path 空 = /<name>（自動避開已佔用的名稱）
 message MountResponse { string file_id = 1; string path = 2; }
 message UnshareRequest  { int64 ns_id = 1; }
 message UnshareResponse { string path = 1; string file_id = 2; int32 moved = 3; int32 members_removed = 4; } // path / file_id：內容在 owner root 中的資料夾
+message Invite { int64 ns_id = 1; string name = 2; string role = 3; string owner_email = 4; int64 created_unix_ms = 5; }
+message ListInvitesResponse  { repeated Invite invites = 1; }
+message AcceptInviteRequest  { int64 ns_id = 1; string path = 2; }
+message DeclineInviteRequest { int64 ns_id = 1; }
 
 service AccountService {   // M5a，§9.1
   rpc GetAccount(GetAccountRequest) returns (Account);                     // email、配額、用量
   rpc ListDevices(ListDevicesRequest) returns (ListDevicesResponse);       // 自己的裝置（含已撤銷的），current 標出呼叫者
   rpc RevokeDevice(RevokeDeviceRequest) returns (RevokeDeviceResponse);    // 撤銷自己的某台裝置；撤銷呼叫者自己 = 登出
+  rpc GetDeviceAuth(GetDeviceAuthRequest) returns (DeviceAuthInfo);        // M5c，§9.2：user_code → 要求授權的裝置名稱 / 平台
+  rpc ApproveDeviceAuth(ApproveDeviceAuthRequest) returns (ApproveDeviceAuthResponse); // M5c：approve = true 核准，false 拒絕
 }
+message DeviceAuthInfo { string device_name = 1; string platform = 2; int64 created_unix_ms = 3; int64 expires_unix_ms = 4; }
+message ApproveDeviceAuthRequest { string user_code = 1; bool approve = 2; }
 message Account { int64 user_id = 1; string email = 2; int64 root_ns_id = 3; int64 quota_bytes = 4; int64 used_bytes = 5; int64 created_unix_ms = 6; }
 message Device {
   string device_id = 1; string name = 2; string platform = 3;
@@ -748,9 +803,12 @@ Planner 對每個 `file_id`（或路徑）做三方比對：
 ### 7.6 傳輸
 
 - 預設並行 4 個上傳、8 個下載，可調整。
-- 頻寬限速（token bucket），可設定上傳 / 下載上限，或「自動」（偵測到使用者其他流量時降速）。
 - 失敗重試採指數退避（1s → 2s → … 上限 5 分鐘，加隨機抖動）。
-- 傳輸佇列持久化在 SQLite，daemon 重啟後繼續。
+- **頻寬限速（M5c）**：token bucket（`golang.org/x/time/rate`），上傳與下載各一個，整個 daemon（所有 namespace 的引擎）共用。限速套在 block 傳輸的 HTTP transport 上：上傳限制 request body 的讀取、下載限制 response body 的讀取（每次最多讀一個 burst，64 KiB）；gRPC 的 metadata 呼叫不限速。設定用 `client limits [--up RATE] [--down RATE]`（如 `5MB`、`500KB`，`0` = 不限），存在 root `state.db` 的 `meta`（`up_limit` / `down_limit`，bytes/s），並更新 `control_seq`，執行中的 daemon 2 秒內套用，進行中的傳輸也立即變速。有限速時同一個檔案的平行 block 數降為約「每 4 MB/s 一條」（至少 1）：限速下平行只會平分頻寬，每個 block 都更晚完成，中斷時損失的半途 block 也更多。原規劃的「自動」模式（偵測到使用者其他流量時降速）延後：跨平台偵測他人流量不可靠。
+- **續傳（M5c）**：原規劃的「傳輸佇列持久化」改為只持久化**下載到一半的檔案**。理由：daemon 每輪都從三棵樹重新規劃（§7.8），另存一份動作佇列會與規劃重複，還可能執行過時的動作；上傳本來就能續傳——伺服器的 `NEED_BLOCKS` 只要求還沒有的 block，重啟後重新 commit 只會補傳缺的。
+  - 有兩個以上 block 的檔案下載到 `.sync-tmp/dl-<file_id>.part`（名稱固定），已寫入並驗過 hash 的 block 記在該 namespace 狀態檔的 `partial_downloads`（file_id → rev、檔名、已完成的 block hash），最多每秒寫一次。
+  - 下一次下載同一個 `(file_id, rev)`（下一輪或 daemon 重啟後）時，先**重讀並驗 hash** 記錄中已完成的 block（防止斷電時沒寫進磁碟的資料被當成完成），只下載其餘的。`rev` 不同就丟掉舊的部分檔重新開始。
+  - rename 成功、或該版本已不存在（`NotFound` / `PermissionDenied`）時刪除紀錄與部分檔。`Prepare` 清掉 `.sync-tmp` 中沒有紀錄的檔案，以及超過 7 天的紀錄。
 
 ### 7.7 選擇性同步
 
@@ -821,12 +879,13 @@ daemon（`client sync LOCAL_DIR`）以「同步輪次」為單位運作，每輪
 | `local_index` | 雜湊快取：path_lower → size、mtime、inode、content_hash |
 | `excluded` | 選擇性同步排除的資料夾：file_id → 設定時的路徑（M3，§7.7） |
 | `mounts` | 只在 root 的 `state.db`：已掛載的 namespace → 掛載點 file_id（M4，§8.4）。每個掛載的 namespace 另有 `<config-dir>/ns/<ns_id>.db`，表結構相同 |
+| `partial_downloads` | 下載到一半的檔案：file_id → rev、`.sync-tmp` 中的檔名、已驗證的 block hash、更新時間（M5c，§7.6） |
 
 一個 config 目錄只對應一個同步根目錄；以不同的根目錄啟動會被拒絕。
 
 **觸發輪次**：fsnotify 事件（debounce 500 ms）、通知 `latest_seq > cursor`、WebSocket 斷線時每 60 秒、每 10 分鐘兜底、上一輪有 busy 檔案或失敗（退避 1s → 5 分鐘）。
 
-M3 加入：`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除確認流程（上方步驟 5）、版本歷史與回收站（§6.7）。M4 加入：多 namespace（§8.4）——每個 namespace 一個引擎與一個狀態檔。尚未實作：傳輸佇列持久化與限速（M5c）。
+M3 加入：`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除確認流程（上方步驟 5）、版本歷史與回收站（§6.7）。M4 加入：多 namespace（§8.4）——每個 namespace 一個引擎與一個狀態檔。M5c 加入：頻寬限速與下載續傳（§7.6）。
 
 ### 7.9 Web 客戶端（M5b）
 
@@ -875,7 +934,8 @@ M3 加入：`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除
 | `['revisions', ns, fileId]` | `ListRevisions` | 還原後、`changed` |
 | `['trash', ns, path]` | `ListDeleted` | 刪除 / 還原後、`changed` |
 | `['members', ns]` | `ListMembers` | 成員變更後 |
-| `['devices']` | `ListDevices` | 撤銷後 |
+| `['devices']` | `ListDevices` | 撤銷後、核准裝置後 |
+| `['invites']` | `ListInvites` | 接受 / 拒絕後、root 的 `changed`（M5c） |
 
 - 預設 `staleTime` 30 秒、視窗重新取得焦點時重新驗證；mutation 成功後只讓受影響的 key 失效（以 `['folder', ns]` 前綴讓整個 namespace 失效）。
 - **即時更新**：前端連 notify 的 WebSocket，訂閱自己的 root 與所有分享 namespace，收到 `changed` 就讓該 namespace 的 key 失效（通知只是提示，資料仍從 API 拿，§6.1）。瀏覽器不能自訂 WebSocket 的 header，所以 access token 改放在 subprotocol：`Sec-WebSocket-Protocol: dbx.v1, bearer.<access_token>`，伺服器選 `dbx.v1` 回應；notify 依 `DBX_WEB_ORIGINS` 檢查 `Origin`。close code `4001` → refresh 後重連，`4003` → 回登入頁。連不上時退回每 60 秒輪詢。
@@ -904,6 +964,11 @@ routes.tsx              路由樹；需要登入的路由在 _app layout 下
 3. **元件層**：只有語意層表達不了的才加，如 `--file-icon-{folder,shared,doc,image,archive,code,media}`、`--dropzone-*`、`--row-height`。
 
 暗色模式依系統設定，可在頁面上切換（存在 localStorage）。
+
+**M5c 加入的頁面**：
+
+- **邀請**：「共用資料夾」頁上方列出待處理邀請（資料夾、owner、角色），可接受或拒絕；側欄顯示邀請數量。成員對話框把邀請中的成員標成「邀請中」，owner 可撤回。被邀請者開著頁面時，伺服器對他的 root 發一則 `changed`（`latest_seq` 不變，桌面客戶端因此不會多跑一輪），前端讓 `['invites']` 失效。
+- **`/device`**（需登入）：輸入桌面客戶端顯示的代碼（網址帶 `?code=` 時預先填好），顯示要求授權的裝置名稱與平台，按「核准」或「拒絕」（§9.2）。
 
 **CSP**：api 對 SPA 回 `Content-Security-Policy`：`default-src 'self'`；`connect-src` 加上 notify 的 URL 與物件儲存的公開 endpoint（presigned URL 的 host）；`worker-src 'self' blob:`；`style-src 'self' 'unsafe-inline'`（Radix 的定位用 inline style）。`/assets/*`（檔名含 hash）快取一年，`index.html` 不快取；未知路徑回 `index.html` 給前端路由。
 
@@ -947,8 +1012,11 @@ routes.tsx              路由樹；需要登入的路由在 _app layout 下
 
 | 操作 | 誰可以 | 效果 |
 |------|--------|------|
-| `SetMember(ns, email, role)` | owner | 新增成員（`editor` / `viewer`）或改角色。新成員立即在自己 root 的 `/<name>` 掛載（已被佔用時用 `<name> (2)`、`(3)`…），不需對方接受（邀請 / 接受流程延到 M5c） |
-| `RemoveMember(ns, email)` | owner 移除他人；任何成員移除自己（離開） | 刪除成員資格與其掛載點（被移除者 root 的 journal 寫 `delete`）。owner 不能離開 |
+| `SetMember(ns, email, role)` | owner | 對方已是成員：改角色，立即生效。不是成員：建立（或更新角色）一筆**邀請**，對方接受後才成為成員（M5c，見下方「邀請」）。email 不存在回 `NotFound` |
+| `RemoveMember(ns, email)` | owner 移除他人；任何成員移除自己（離開） | 刪除成員資格與其掛載點（被移除者 root 的 journal 寫 `delete`）。owner 不能離開。對方只有邀請時，owner 以此撤回邀請 |
+| `ListInvites` | 任何用戶 | 自己收到的待處理邀請（M5c） |
+| `AcceptInvite(ns, path)` | 被邀請者 | 邀請轉成成員資格並掛載（`path` 空白 = `/<name>`，已被佔用時用 `<name> (2)`、`(3)`…），同一個 transaction（M5c） |
+| `DeclineInvite(ns)` | 被邀請者 | 刪除邀請；owner 之後可以再邀（M5c） |
 | `Mount(ns, path)` | 沒有掛載點的成員 | 重新掛載（例如在本地刪掉掛載資料夾之後，見 §8.4） |
 | `ListNamespaces` | 任何用戶 | 自己所屬的 namespace：角色、名稱、owner、掛載點路徑 |
 | `ListMembers(ns)` | 成員 | 成員與角色 |
@@ -956,13 +1024,20 @@ routes.tsx              路由樹；需要登入的路由在 _app layout 下
 
 lock 順序一律「shared namespace → 成員的 root namespace（多個時依 ns_id 由小到大）」，避免死結。
 
+**邀請（M5c）**：M4 的 `SetMember` 直接在對方 root 掛載，等於任何知道 email 的人都能把內容推到別人的所有裝置上（佔用對方的磁碟與頻寬、內容不受對方控制）。所以新成員改為「邀請 → 接受」：
+
+- 邀請存在 `namespace_invites`，**不是**成員資格：角色檢查與角色快取只看 `namespace_members`，邀請不給任何讀寫權。只能邀請已註冊的用戶（沒有寄信服務，對方在 Web 或 CLI 看到邀請）。
+- `SetMember` 建立邀請後，對被邀請者的 root 發一則 `changed`（`latest_seq` 為目前值，桌面客戶端比對 cursor 後不會多跑一輪），開著的 Web 頁面因此即時看到邀請。
+- `AcceptInvite`：鎖 shared namespace（確認未取消分享、邀請仍在）→ 刪除邀請、插入 `namespace_members` → 鎖自己的 root、建立掛載點（沿用 `Mount` 的邏輯）→ 角色快取失效。桌面客戶端不需要知道邀請，它只看到 root journal 中出現一個新掛載點（§8.4）。
+- 邀請不過期；被接受、拒絕、撤回或 `Unshare` 時刪除。`ListMembers` 會一併列出邀請（`pending = true`）。
+
 **取消分享（`Unshare`，M5a，單一 transaction）**——`ShareFolder` 的反向：
 
 1. 鎖住 shared namespace（確認呼叫者是 owner），再依 ns_id 順序鎖住所有成員的 root namespace。
 2. 決定內容在 owner root 中的位置：owner 有掛載點就是**掛載點那一列本身**（`mount_ns_id` 清掉、原地變回一般資料夾，`file_id` 不變，journal `modify`）；沒有掛載點（owner 先前卸載了）就新建 `/<name>`（被佔用時 `<name> (2)`…，journal `add`）。
 3. owner root 的 `next_seq` 提高到 `max(root.next_seq, shared.next_seq)`，讓搬回來的 revision 編號一定小於之後的新 seq（與分享時相同的理由）。
 4. shared namespace 的所有 `files` 列（存在中與回收站中）連同所有 revision 搬到 owner root，路徑加上資料夾前綴，`file_id` 不變。存在中的項目依路徑由淺到深各寫一筆 journal `add`（rev 沿用 `latest_rev`）。回收站中的項目每個刪除批次換一個新的 `deleted_seq`（從 owner root 配發，不寫 journal），避免和 root 原有的批次撞號；回收站因此保留，30 天內仍可救回。
-5. 移除所有非 owner 成員：刪除 `namespace_members` 與他們的掛載點（各自 root 的 journal 寫 `delete`）。最後刪除 owner 的成員資格、設定 `namespaces.unshared_at`。shared namespace 的 journal 留著，但已沒有人能讀。
+5. 移除所有非 owner 成員：刪除 `namespace_members` 與他們的掛載點（各自 root 的 journal 寫 `delete`），待處理的邀請一併刪除（M5c）。最後刪除 owner 的成員資格、設定 `namespaces.unshared_at`。shared namespace 的 journal 留著，但已沒有人能讀。
 6. 角色快取失效（§8.2）；通知 owner 與所有被移除成員的 root。
 
 **刪除分享資料夾** = `Unshare` 後由 owner 照一般方式刪除該資料夾（進 owner 的回收站）。不另外提供「直接刪掉整個 namespace」：那會繞過回收站。
@@ -1016,7 +1091,7 @@ root 引擎對掛載點的規則（其餘照 §7.8）：
 
 **通知**：WebSocket 訂閱 root 與所有已掛載的 namespace；掛載集合改變時重新連線訂閱新的集合。任何 namespace 的 `latest_seq` 大於其 cursor 就排一輪。
 
-**CLI 路徑**：`history`、`restore`、`trash`、`undelete`、`exclude`、`include`、`ls` 的路徑一律是「同步根目錄下的路徑」，客戶端以 `ListNamespaces` 的掛載點路徑換算成 (ns, namespace 內路徑)。新增指令：`share DIR`、`shares`、`members DIR`、`invite DIR EMAIL [--role editor|viewer]`、`remove-member DIR EMAIL`、`leave DIR`、`mount NS_ID [PATH]`；M5a 加上 `unshare DIR`。
+**CLI 路徑**：`history`、`restore`、`trash`、`undelete`、`exclude`、`include`、`ls` 的路徑一律是「同步根目錄下的路徑」，客戶端以 `ListNamespaces` 的掛載點路徑換算成 (ns, namespace 內路徑)。新增指令：`share DIR`、`shares`、`members DIR`、`invite DIR EMAIL [--role editor|viewer]`、`remove-member DIR EMAIL`、`leave DIR`、`mount NS_ID [PATH]`；M5a 加上 `unshare DIR`；M5c 加上 `invites`、`accept NS_ID [PATH]`、`decline NS_ID`（`invite` 改為送出邀請，`remove-member` 也用來撤回邀請；`status` 會提示待處理的邀請數）。
 
 ---
 
@@ -1032,7 +1107,7 @@ root 引擎對掛載點的規則（其餘照 §7.8）：
 | 防止 hash 偽造 | 上傳後伺服器驗證內容 hash；未驗證的 block 不得被 commit 引用 |
 | 去重下的存取控制 | 下載 block 前檢查請求者有權存取的某個 revision 確實引用該 `(block_owner_id, hash)`（不能只憑 hash 下載） |
 | 靜態加密 | 物件儲存 SSE；PostgreSQL 磁碟加密 |
-| 本地 | refresh token 存 OS keychain（macOS Keychain / Windows Credential Manager / libsecret）。**M1–M5b 暫存在客戶端設定目錄的 `credentials.json`（權限 0600）**，keychain 與 Device Authorization Grant 於 M5c 實作 |
+| 本地 | refresh token 存 OS keychain（macOS Keychain / Windows Credential Manager / Secret Service），沒有 keychain 時退回設定目錄的 `credentials.json`（權限 0600），見 §9.3 |
 | Web | refresh token 放 `HttpOnly`、`SameSite=Strict` cookie，access token 只在記憶體；`/api/web/*` 另要求自訂 header 防 CSRF；SPA 帶 CSP（§7.9） |
 | 稽核 | 登入、裝置授權、分享、權限變更、大量刪除寫入稽核日誌 |
 | 濫用防護 | Gateway 依用戶與 IP 限流；上傳配額檢查 |
@@ -1046,6 +1121,32 @@ root 引擎對掛載點的規則（其餘照 §7.8）：
   3. gRPC interceptor 驗證 JWT 後檢查該集合，命中即回 `Unauthenticated`；notify 收到撤銷訊息時以 close code `4003` 關閉該裝置的連線，建立連線時也檢查。所以撤銷**立即生效**；只有 Redis 不可用時，最多延遲到下一次每分鐘的 DB 重新載入。
 - 撤銷不可復原；要再使用該電腦就重新 `login`（建立新裝置）。
 - admin CLI 也可撤銷任何裝置（§13.4），走同一段程式。
+
+### 9.2 Device Authorization Grant（M5c）
+
+桌面客戶端不需要輸入密碼：`client login` 預設走 OAuth2 Device Authorization Grant（RFC 8628 的流程，以 gRPC 實作）。
+
+1. 客戶端 `AuthService.StartDeviceAuth(device_name, platform)`（不需 token）。伺服器產生：
+   - `device_code`：32 bytes 隨機（base64url），DB 只存 SHA-256；
+   - `user_code`：8 個字元，字母表 `BCDFGHJKLMNPQRSTVWXZ`（沒有母音與易混淆字，20^8 ≈ 2.6×10^10 種），顯示為 `XXXX-XXXX`，比對時忽略大小寫與 `-`；
+   - 10 分鐘有效，最短輪詢間隔 5 秒。順便刪掉過期超過一天的舊紀錄。
+2. 客戶端印出 `verification_uri`（`DBX_WEB_URL` + `/device`）與 `user_code`，並嘗試開啟瀏覽器到 `verification_uri_complete`（`?code=` 預先填好）。
+3. 使用者在 Web 登入（需要時），`/device` 頁以 `AccountService.GetDeviceAuth(user_code)` 顯示要求授權的裝置名稱與平台，按「核准」→ `ApproveDeviceAuth(user_code, true)`（記下 `approved_by`），或「拒絕」（`denied_at`）。頁面提醒：只核准自己剛在電腦上啟動的登入——有人給你代碼要你核准，就是想拿走你的帳號。
+4. 客戶端每 `interval` 秒 `PollDeviceAuth(device_code)`：
+   - 還沒核准 → `PENDING`；比上次輪詢早於 `interval` → `SLOW_DOWN`（客戶端把間隔加 5 秒）；
+   - 已核准 → 在同一個 transaction 建立裝置（名稱與平台取自步驟 1）並發 token，記下 `device_id`，之後同一個 `device_code` 再換一律 `NotFound`（只能換一次）；
+   - 被拒絕 → `PermissionDenied`；過期或不存在 → `NotFound`。
+5. 核准與換發都寫 info 日誌（user_id、device_id，不記代碼）。
+
+`client login --password`（或環境變數 `DBX_PASSWORD` 有值時）仍走帳密 `Login`，給 e2e 測試與沒有瀏覽器的環境使用。`DBX_WEB_URL` 沒設定時 `verification_uri` 只有路徑 `/device`，客戶端提示「在 Web 介面開啟 /device」。
+
+### 9.3 Keychain（M5c）
+
+- refresh token（以及 access token）存在 OS keychain：service `dropboxlike`、account = 設定目錄的絕對路徑（一台電腦可以有多個設定目錄）。使用 `github.com/zalando/go-keyring`（純 Go，免 CGO：macOS 呼叫 `security`、Windows 用 Credential Manager、Linux 經 D-Bus 的 Secret Service）。
+- `credentials.json` 只留非秘密的欄位（server、user_id、device_id、notify URL、裝置名稱），加上 `"token_store": "keychain"` 或 `"file"`。
+- **退回檔案**：keychain 不可用（無頭 Linux、WSL、沒有 Secret Service）時，token 照舊寫在 `credentials.json`（0600），登入時印出一行提示。也可用 `--token-store file` 強制。之後的讀寫都依 `token_store` 走同一處，不會兩邊混用。
+- 舊版（M1–M5b）的 `credentials.json` 內含 token：讀到時照用；下次輪換時若 keychain 可用就搬進 keychain、從檔案移除。
+- `client logout` 同時刪除 keychain 項目與 `credentials.json`。
 
 ---
 
@@ -1362,6 +1463,7 @@ flowchart LR
 | `DBX_HTTP_ADDR` | 依角色：api `:8080`、notify `:8081`、worker `:8082` | 同左 |
 | `DBX_GRPC_ADDR` | api `:8443`（本地為明文 h2c） | `:8443`（TLS 在 Gateway 終結，後端 h2c） |
 | `DBX_DEFAULT_QUOTA_BYTES` | `1099511627776`（1 TiB） | 依方案 |
+| `DBX_WEB_URL` | `http://localhost:8080` | `https://www.<domain>`（Web 的公開網址；Device Authorization Grant 的 `verification_uri` 以它開頭，§9.2。空白 = 只回 `/device`） |
 | `DBX_SHUTDOWN_DRAIN` | `0s` | `5s`（SIGTERM 後先讓 `/readyz` 失敗、繼續服務，等負載平衡器摘除） |
 | `DBX_SHUTDOWN_TIMEOUT` | `25s` | `25s`（需小於 `terminationGracePeriodSeconds` 減掉 drain） |
 | `DBX_WEB_NOTIFY_URL` | `ws://localhost:8081` | `wss://notify.<domain>`（api 經 `/api/web/config` 告訴前端；也加進 CSP 的 `connect-src`；空白 = Web 不連 notify，改輪詢） |
@@ -1431,7 +1533,7 @@ dropboxlike/
 | **M4：分享資料夾** | shared namespace、掛載（§8.1）、權限、多 namespace 同步與訂閱（§8.4）、viewer 唯讀規劃 | 3 個用戶在共享資料夾協作，權限正確 |
 | **M5a：營運** | 版本清理與 block GC worker、對帳（§10.3）、`journal_floor`（§5.3）、裝置管理與即時撤銷（§9.1）、取消分享（§8.1）、角色快取（§8.2）、Prometheus 指標與告警規則（§11.4）、admin CLI（§13.4） | worker 在 e2e 中清掉過期版本與 block 且不刪到任何仍被引用的內容；撤銷的裝置立即被拒；取消分享後 owner 不重傳、成員保留改過的檔案 |
 | **M5b：Web** | REST gateway（grpc-gateway）、Web session（HttpOnly cookie）、Web 前端（React + Vite + shadcn/ui + TanStack Query，build 結果以 Go embed 由 api 提供，同一個 image）、瀏覽器端 FastCDC 上傳、notify 的瀏覽器認證（§7.9） | 在瀏覽器完成瀏覽 / 上傳 / 下載 / 改名 / 刪除 / 版本還原 / 回收站 / 分享 / 裝置撤銷；上傳的 block 與桌面客戶端去重 |
-| **M5c：客戶端與邀請** | 邀請 / 接受流程、Device Authorization Grant、keychain；客戶端頻寬限速、傳輸佇列持久化（§7） | 可上線的 beta 版 |
+| **M5c：客戶端與邀請** | 邀請 / 接受流程（§8.1）、Device Authorization Grant（§9.2）、keychain（§9.3）；客戶端頻寬限速與下載續傳（§7.6） | 新成員必須接受邀請才掛載；桌面客戶端不輸入密碼即可在瀏覽器核准登入；中斷的大檔下載只補傳缺少的 block；可上線的 beta 版 |
 | **M6：上 GCP** | `gcs` BlobStore 實作、Terraform、Kustomize overlays、CI/CD、Cloud SQL / Memorystore 接線 | staging 環境在 GKE 上通過同一套 e2e 測試 |
 
 ### 13.3 測試策略

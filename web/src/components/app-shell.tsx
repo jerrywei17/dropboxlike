@@ -16,7 +16,7 @@ import {
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useLiveStatus } from '@/notify/live-updates'
-import { accountQuery } from '@/queries/queries'
+import { accountQuery, invitesQuery } from '@/queries/queries'
 import { cn } from '@/lib/utils'
 import { QuotaMeter } from './quota-meter'
 import { ThemeToggle } from './theme-toggle'
@@ -46,6 +46,8 @@ function Brand() {
 
 function SidebarNav({ onNavigate }: { onNavigate?: () => void }) {
   const { data: account } = useQuery(accountQuery())
+  const { data: invites } = useQuery(invitesQuery())
+  const badges: Partial<Record<NavItem['to'], number>> = { '/shared': invites?.length ?? 0 }
   return (
     <div className="flex h-full flex-col gap-6 p-3">
       <div className="flex h-10 items-center">
@@ -64,6 +66,14 @@ function SidebarNav({ onNavigate }: { onNavigate?: () => void }) {
           >
             <Icon className="size-4" />
             {label}
+            {!!badges[to] && (
+              <span
+                className="ml-auto min-w-5 rounded-full bg-primary px-1.5 text-center text-xs leading-5 text-primary-foreground"
+                aria-label={`${badges[to]} 個待處理的邀請`}
+              >
+                {badges[to]}
+              </span>
+            )}
           </Link>
         ))}
       </nav>

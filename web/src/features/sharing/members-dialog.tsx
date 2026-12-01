@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { UserMinus } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
 import type { Role } from '@/api/types'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
@@ -28,9 +29,9 @@ function RoleSelect({ value, onChange, disabled }: { value: MemberRole; onChange
 }
 
 /**
- * Members of a shared folder. The owner adds people by email (they get the
- * folder mounted right away, design.md §8.1), changes roles and removes
- * them; everyone else sees the list.
+ * Members of a shared folder. The owner invites people by email (the
+ * folder reaches them once they accept, design.md §8.1), changes roles and
+ * removes members or withdraws invitations; everyone else sees the list.
  */
 export function MembersDialog({ nsId, onOpenChange }: { nsId: string | null; onOpenChange: (o: boolean) => void }) {
   return (
@@ -62,7 +63,7 @@ function Members({ nsId }: { nsId: string }) {
       <DialogHeader>
         <DialogTitle>「{ns?.name ?? '共用資料夾'}」的成員</DialogTitle>
         <DialogDescription>
-          {isOwner ? '加入的成員會立即在自己的檔案中看到這個資料夾。' : `擁有者：${ns?.ownerEmail ?? ''}`}
+          {isOwner ? '被邀請的人接受後，才會在自己的檔案中看到這個資料夾。' : `擁有者：${ns?.ownerEmail ?? ''}`}
         </DialogDescription>
       </DialogHeader>
       {isOwner && (
@@ -77,7 +78,7 @@ function Members({ nsId }: { nsId: string }) {
           />
           <RoleSelect value={role} onChange={setRole} />
           <Button type="submit" disabled={m.setMember.isPending || !email.trim()}>
-            加入
+            邀請
           </Button>
         </form>
       )}
@@ -91,6 +92,7 @@ function Members({ nsId }: { nsId: string }) {
           : members?.map((mem) => (
               <li key={mem.userId} className="flex items-center gap-2 px-3 py-2">
                 <span className="min-w-0 flex-1 truncate text-sm">{mem.email}</span>
+                {mem.pending && <Badge variant="warning">邀請中</Badge>}
                 {isOwner && mem.role !== 'owner' ? (
                   <>
                     <RoleSelect
@@ -101,7 +103,7 @@ function Members({ nsId }: { nsId: string }) {
                     <Button
                       variant="ghost"
                       size="icon-sm"
-                      aria-label={`移除 ${mem.email}`}
+                      aria-label={mem.pending ? `撤回給 ${mem.email} 的邀請` : `移除 ${mem.email}`}
                       disabled={m.removeMember.isPending}
                       onClick={() => m.removeMember.mutate(mem.email)}
                     >

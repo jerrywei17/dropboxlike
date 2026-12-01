@@ -26,6 +26,9 @@ const (
 	SharingService_RemoveMember_FullMethodName   = "/dbx.v1.SharingService/RemoveMember"
 	SharingService_Mount_FullMethodName          = "/dbx.v1.SharingService/Mount"
 	SharingService_Unshare_FullMethodName        = "/dbx.v1.SharingService/Unshare"
+	SharingService_ListInvites_FullMethodName    = "/dbx.v1.SharingService/ListInvites"
+	SharingService_AcceptInvite_FullMethodName   = "/dbx.v1.SharingService/AcceptInvite"
+	SharingService_DeclineInvite_FullMethodName  = "/dbx.v1.SharingService/DeclineInvite"
 )
 
 // SharingServiceClient is the client API for SharingService service.
@@ -43,11 +46,13 @@ type SharingServiceClient interface {
 	ListNamespaces(ctx context.Context, in *ListNamespacesRequest, opts ...grpc.CallOption) (*ListNamespacesResponse, error)
 	// ListMembers lists the members of a namespace the caller belongs to.
 	ListMembers(ctx context.Context, in *ListMembersRequest, opts ...grpc.CallOption) (*ListMembersResponse, error)
-	// SetMember adds a member (mounted right away) or changes a role.
+	// SetMember changes a member's role, or invites a user who is not a
+	// member yet: they become one only by accepting (design.md §8.1).
 	// Owner only.
 	SetMember(ctx context.Context, in *SetMemberRequest, opts ...grpc.CallOption) (*SetMemberResponse, error)
-	// RemoveMember removes a member and their mount. The owner removes
-	// others; any other member may remove themselves (leave).
+	// RemoveMember removes a member and their mount, or withdraws an
+	// invitation. The owner removes others; any other member may remove
+	// themselves (leave).
 	RemoveMember(ctx context.Context, in *RemoveMemberRequest, opts ...grpc.CallOption) (*RemoveMemberResponse, error)
 	// Mount mounts a namespace the caller belongs to but has no mount of.
 	Mount(ctx context.Context, in *MountRequest, opts ...grpc.CallOption) (*MountResponse, error)
@@ -55,6 +60,13 @@ type SharingServiceClient interface {
 	// trash included, move back into the owner's root namespace with their
 	// file_ids. Owner only (design.md §8.1).
 	Unshare(ctx context.Context, in *UnshareRequest, opts ...grpc.CallOption) (*UnshareResponse, error)
+	// ListInvites lists the invitations the caller has not answered yet.
+	ListInvites(ctx context.Context, in *ListInvitesRequest, opts ...grpc.CallOption) (*ListInvitesResponse, error)
+	// AcceptInvite makes the caller a member and mounts the namespace, at
+	// path or (empty) at the first free "/<name>", "/<name> (n)".
+	AcceptInvite(ctx context.Context, in *AcceptInviteRequest, opts ...grpc.CallOption) (*MountResponse, error)
+	// DeclineInvite drops an invitation; the owner may invite again.
+	DeclineInvite(ctx context.Context, in *DeclineInviteRequest, opts ...grpc.CallOption) (*DeclineInviteResponse, error)
 }
 
 type sharingServiceClient struct {
@@ -135,6 +147,36 @@ func (c *sharingServiceClient) Unshare(ctx context.Context, in *UnshareRequest, 
 	return out, nil
 }
 
+func (c *sharingServiceClient) ListInvites(ctx context.Context, in *ListInvitesRequest, opts ...grpc.CallOption) (*ListInvitesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListInvitesResponse)
+	err := c.cc.Invoke(ctx, SharingService_ListInvites_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *sharingServiceClient) AcceptInvite(ctx context.Context, in *AcceptInviteRequest, opts ...grpc.CallOption) (*MountResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MountResponse)
+	err := c.cc.Invoke(ctx, SharingService_AcceptInvite_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *sharingServiceClient) DeclineInvite(ctx context.Context, in *DeclineInviteRequest, opts ...grpc.CallOption) (*DeclineInviteResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeclineInviteResponse)
+	err := c.cc.Invoke(ctx, SharingService_DeclineInvite_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SharingServiceServer is the server API for SharingService service.
 // All implementations must embed UnimplementedSharingServiceServer
 // for forward compatibility.
@@ -150,11 +192,13 @@ type SharingServiceServer interface {
 	ListNamespaces(context.Context, *ListNamespacesRequest) (*ListNamespacesResponse, error)
 	// ListMembers lists the members of a namespace the caller belongs to.
 	ListMembers(context.Context, *ListMembersRequest) (*ListMembersResponse, error)
-	// SetMember adds a member (mounted right away) or changes a role.
+	// SetMember changes a member's role, or invites a user who is not a
+	// member yet: they become one only by accepting (design.md §8.1).
 	// Owner only.
 	SetMember(context.Context, *SetMemberRequest) (*SetMemberResponse, error)
-	// RemoveMember removes a member and their mount. The owner removes
-	// others; any other member may remove themselves (leave).
+	// RemoveMember removes a member and their mount, or withdraws an
+	// invitation. The owner removes others; any other member may remove
+	// themselves (leave).
 	RemoveMember(context.Context, *RemoveMemberRequest) (*RemoveMemberResponse, error)
 	// Mount mounts a namespace the caller belongs to but has no mount of.
 	Mount(context.Context, *MountRequest) (*MountResponse, error)
@@ -162,6 +206,13 @@ type SharingServiceServer interface {
 	// trash included, move back into the owner's root namespace with their
 	// file_ids. Owner only (design.md §8.1).
 	Unshare(context.Context, *UnshareRequest) (*UnshareResponse, error)
+	// ListInvites lists the invitations the caller has not answered yet.
+	ListInvites(context.Context, *ListInvitesRequest) (*ListInvitesResponse, error)
+	// AcceptInvite makes the caller a member and mounts the namespace, at
+	// path or (empty) at the first free "/<name>", "/<name> (n)".
+	AcceptInvite(context.Context, *AcceptInviteRequest) (*MountResponse, error)
+	// DeclineInvite drops an invitation; the owner may invite again.
+	DeclineInvite(context.Context, *DeclineInviteRequest) (*DeclineInviteResponse, error)
 	mustEmbedUnimplementedSharingServiceServer()
 }
 
@@ -192,6 +243,15 @@ func (UnimplementedSharingServiceServer) Mount(context.Context, *MountRequest) (
 }
 func (UnimplementedSharingServiceServer) Unshare(context.Context, *UnshareRequest) (*UnshareResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Unshare not implemented")
+}
+func (UnimplementedSharingServiceServer) ListInvites(context.Context, *ListInvitesRequest) (*ListInvitesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListInvites not implemented")
+}
+func (UnimplementedSharingServiceServer) AcceptInvite(context.Context, *AcceptInviteRequest) (*MountResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method AcceptInvite not implemented")
+}
+func (UnimplementedSharingServiceServer) DeclineInvite(context.Context, *DeclineInviteRequest) (*DeclineInviteResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeclineInvite not implemented")
 }
 func (UnimplementedSharingServiceServer) mustEmbedUnimplementedSharingServiceServer() {}
 func (UnimplementedSharingServiceServer) testEmbeddedByValue()                        {}
@@ -340,6 +400,60 @@ func _SharingService_Unshare_Handler(srv interface{}, ctx context.Context, dec f
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SharingService_ListInvites_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListInvitesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SharingServiceServer).ListInvites(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SharingService_ListInvites_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SharingServiceServer).ListInvites(ctx, req.(*ListInvitesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SharingService_AcceptInvite_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AcceptInviteRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SharingServiceServer).AcceptInvite(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SharingService_AcceptInvite_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SharingServiceServer).AcceptInvite(ctx, req.(*AcceptInviteRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SharingService_DeclineInvite_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeclineInviteRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SharingServiceServer).DeclineInvite(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SharingService_DeclineInvite_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SharingServiceServer).DeclineInvite(ctx, req.(*DeclineInviteRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // SharingService_ServiceDesc is the grpc.ServiceDesc for SharingService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -374,6 +488,18 @@ var SharingService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Unshare",
 			Handler:    _SharingService_Unshare_Handler,
+		},
+		{
+			MethodName: "ListInvites",
+			Handler:    _SharingService_ListInvites_Handler,
+		},
+		{
+			MethodName: "AcceptInvite",
+			Handler:    _SharingService_AcceptInvite_Handler,
+		},
+		{
+			MethodName: "DeclineInvite",
+			Handler:    _SharingService_DeclineInvite_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

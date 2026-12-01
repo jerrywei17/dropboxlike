@@ -78,8 +78,12 @@ export function useLiveUpdates(rootNsId: string) {
         if (msg.type === 'changed' && msg.ns_id) {
           const ns = String(msg.ns_id)
           invalidateNamespace(ns)
-          // Mount points are rows of the root namespace.
-          if (ns === rootNsId) void queryClient.invalidateQueries({ queryKey: qk.namespaces })
+          // Mount points are rows of the root namespace; an invitation
+          // arriving or going away also pokes the root (design.md §8.1).
+          if (ns === rootNsId) {
+            void queryClient.invalidateQueries({ queryKey: qk.namespaces })
+            void queryClient.invalidateQueries({ queryKey: qk.invites })
+          }
         }
       }
       ws.onclose = (e) => {

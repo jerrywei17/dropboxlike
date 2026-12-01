@@ -119,13 +119,56 @@ func (e *Engine) Prepare() error {
 	if err := e.checkRoot(); err != nil {
 		return err
 	}
-	// Leftovers of interrupted downloads.
+	return e.cleanTmp()
+}
+
+// partialMaxAge is how long a download in progress is kept for resuming.
+const partialMaxAge = 7 * 24 * time.Hour
+
+// cleanTmp removes leftovers of interrupted downloads from .sync-tmp,
+// except the ones recorded for resuming (design.md §7.6), and forgets
+// records that are too old or whose file is gone.
+func (e *Engine) cleanTmp() error {
+	partials, err := e.DB.Partials()
+	if err != nil {
+		return err
+	}
+	keep := map[string]bool{}
+	for _, p := range partials {
+		_, statErr := os.Stat(filepath.Join(e.tmpDir(), p.Name))
+		if statErr != nil || e.now().Sub(p.Updated) > partialMaxAge || p.Name != transfer.PartialName(p.FileID) {
+			if err := e.DB.DeletePartial(p.FileID); err != nil {
+				return err
+			}
+			continue
+		}
+		keep[p.Name] = true
+	}
 	entries, _ := os.ReadDir(e.tmpDir())
 	for _, d := range entries {
-		_ = os.RemoveAll(filepath.Join(e.tmpDir(), d.Name()))
+		if !keep[d.Name()] {
+			_ = os.RemoveAll(filepath.Join(e.tmpDir(), d.Name()))
+		}
 	}
 	return nil
 }
+
+// partials adapts the state database to transfer.ResumeStore.
+type partials struct{ db *localdb.DB }
+
+func (p partials) LoadPartial(fileID string) (*transfer.Partial, error) {
+	r, err := p.db.Partial(fileID)
+	if r == nil || err != nil {
+		return nil, err
+	}
+	return &transfer.Partial{Rev: r.Rev, Name: r.Name, Done: r.Done}, nil
+}
+
+func (p partials) SavePartial(fileID string, t transfer.Partial) error {
+	return p.db.PutPartial(localdb.Partial{FileID: fileID, Rev: t.Rev, Name: t.Name, Done: t.Done})
+}
+
+func (p partials) DeletePartial(fileID string) error { return p.db.DeletePartial(fileID) }
 
 func (e *Engine) checkRoot() error {
 	info, err := os.Stat(e.Root)
@@ -816,7 +859,7 @@ func (e *Engine) download(ctx context.Context, r *localdb.RemoteEntry, expect *L
 		entry.Blocks = append(entry.Blocks, &dbxv1.BlockRef{Hash: b.Hash, Size: b.Size})
 	}
 	down := &transfer.Downloader{Meta: e.Meta, Blocks: e.Blocks, HTTP: e.HTTP, NS: e.NS}
-	tmp, err := down.Fetch(ctx, entry, e.tmpDir())
+	tmp, err := down.FetchResumable(ctx, entry, e.tmpDir(), partials{e.DB})
 	if err != nil {
 		if status.Code(err) == codes.NotFound || status.Code(err) == codes.PermissionDenied {
 			return fmt.Errorf("%w: %v", errConflict, err) // the revision is gone; pull again

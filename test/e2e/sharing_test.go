@@ -38,6 +38,19 @@ func (c *client) setMember(ns int64, email, role string) *dbxv1.SetMemberRespons
 	return r
 }
 
+// addMember invites m and accepts the invitation as m (design.md §8.1).
+func (c *client) addMember(ns int64, m *client, role string) *dbxv1.MountResponse {
+	c.t.Helper()
+	if r := c.setMember(ns, m.email, role); !r.GetInvited() {
+		c.t.Fatalf("invite %s: %+v", m.email, r)
+	}
+	r, err := m.sharing().AcceptInvite(ctx(c.t), &dbxv1.AcceptInviteRequest{NsId: ns})
+	if err != nil {
+		c.t.Fatalf("%s accepts: %v", m.email, err)
+	}
+	return r
+}
+
 func (c *client) namespace(ns int64) *dbxv1.NamespaceInfo {
 	c.t.Helper()
 	r, err := c.sharing().ListNamespaces(ctx(c.t), &dbxv1.ListNamespacesRequest{})
@@ -147,10 +160,10 @@ func TestSharingServer(t *testing.T) {
 	// Members: outsiders see nothing.
 	_, err = b.listNS(ns)
 	wantCode(t, err, codes.PermissionDenied, "non-member lists")
-	if r := a.setMember(ns, "bob@example.com", "editor"); !r.GetAdded() || r.GetMountPath() != "/proj" {
+	if r := a.addMember(ns, b, "editor"); r.GetPath() != "/proj" {
 		t.Fatalf("add bob: %+v", r)
 	}
-	a.setMember(ns, "carol@example.com", "viewer")
+	a.addMember(ns, c, "viewer")
 	if n := b.namespace(ns); n == nil || n.GetRole() != "editor" || n.GetMountPath() != "/proj" || n.GetOwnerEmail() != "alice@example.com" {
 		t.Fatalf("bob's view: %+v", n)
 	}
@@ -200,7 +213,7 @@ func TestSharingServer(t *testing.T) {
 
 	// Deleting a mount point unmounts: membership stays, nothing goes to
 	// the trash, and Mount brings it back (once).
-	a.setMember(ns, "bob@example.com", "editor")
+	a.addMember(ns, b, "editor")
 	m := b.list("/")["/proj"]
 	del, err := b.meta.DeleteFile(cx, &dbxv1.DeleteFileRequest{NsId: b.ns, FileId: m.GetFileId(), ParentRev: m.GetRev()})
 	must(t, err)
@@ -234,8 +247,8 @@ func TestSharingServer(t *testing.T) {
 	if _, err := c.meta.CreateFolder(cx, &dbxv1.CreateFolderRequest{NsId: c.ns, Path: "/proj"}); err != nil {
 		t.Fatal(err)
 	}
-	if r := a.setMember(ns, "carol@example.com", "viewer"); r.GetMountPath() != "/proj (2)" {
-		t.Fatalf("carol mounted at %s", r.GetMountPath())
+	if r := a.addMember(ns, c, "viewer"); r.GetPath() != "/proj (2)" {
+		t.Fatalf("carol mounted at %s", r.GetPath())
 	}
 	// Nested sharing is refused.
 	if _, err := a.meta.CreateFolder(cx, &dbxv1.CreateFolderRequest{NsId: a.ns, Path: "/outer"}); err != nil {
@@ -312,8 +325,8 @@ func TestSharedFolderSync(t *testing.T) {
 		t.Fatalf("alice-desktop syncs %v", got)
 	}
 
-	ca.setMember(ns, "bob@example.com", "editor")
-	ca.setMember(ns, "carol@example.com", "viewer")
+	ca.addMember(ns, cb, "editor")
+	ca.addMember(ns, cc, "viewer")
 	settle(t, a, a2, b, c)
 	if b.read("Proj/spec.md") != "v1" || c.read("Proj/design/a.txt") != "a" || b.exists("notes.txt") {
 		t.Fatalf("bob: %v", snapKeys(snapshot(t, b.root)))
@@ -403,8 +416,8 @@ func TestSharedFolderSync(t *testing.T) {
 	}
 
 	// Back in; deleting the mount folder locally only unmounts it.
-	if r := ca.setMember(ns, "bob@example.com", "editor"); r.GetMountPath() != "/Proj (2)" {
-		t.Fatalf("bob re-added at %s", r.GetMountPath())
+	if r := ca.addMember(ns, cb, "editor"); r.GetPath() != "/Proj (2)" {
+		t.Fatalf("bob re-added at %s", r.GetPath())
 	}
 	settle(t, a, a2, b)
 	if b.read("Proj (2)/spec.md") != "alice v3" {

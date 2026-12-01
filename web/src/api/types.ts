@@ -119,10 +119,28 @@ export interface NamespaceInfo {
   mountFileId: string
 }
 
+export interface Invite {
+  nsId: Int64
+  name: string
+  role: Exclude<Role, 'owner'>
+  ownerEmail: string
+  createdUnixMs: Int64
+}
+
+/** A device asking for access with the Device Authorization Grant. */
+export interface DeviceAuthInfo {
+  deviceName: string
+  platform: string
+  createdUnixMs: Int64
+  expiresUnixMs: Int64
+}
+
 export interface Member {
   userId: Int64
   email: string
   role: Role
+  /** Invited, has not accepted yet: no access. */
+  pending: boolean
 }
 
 export interface Account {

@@ -44,6 +44,9 @@ type API struct {
 	// Revocations is this instance's set of revoked devices; the signer
 	// must already check it (auth.Signer.CheckRevocations). May be nil.
 	Revocations *auth.Revocations
+	// WebURL is the web app's public URL, for device authorization
+	// links (design.md §9.2).
+	WebURL string
 }
 
 // NewAPI returns a gRPC server with AuthService, AccountService,
@@ -52,7 +55,7 @@ func NewAPI(a API) *grpc.Server {
 	srv := New(a.Log, a.Signer)
 	roles := &access.Roles{DB: a.DB, Redis: a.Redis, Log: a.Log}
 	blocks := &blockstore.Service{DB: a.DB, Blobs: a.Blobs, Log: a.Log, Roles: roles}
-	dbxv1.RegisterAuthServiceServer(srv, &auth.Service{DB: a.DB, Signer: a.Signer, Log: a.Log, DefaultQuota: a.DefaultQuota})
+	dbxv1.RegisterAuthServiceServer(srv, &auth.Service{DB: a.DB, Signer: a.Signer, Log: a.Log, DefaultQuota: a.DefaultQuota, WebURL: a.WebURL})
 	dbxv1.RegisterAccountServiceServer(srv, &auth.AccountService{DB: a.DB, Log: a.Log, Redis: a.Redis, Local: a.Revocations})
 	meta := &metadata.Service{DB: a.DB, Blocks: blocks, Log: a.Log, Notify: a.Notify, Roles: roles}
 	dbxv1.RegisterMetadataServiceServer(srv, meta)

@@ -1,4 +1,4 @@
-import { Link, useNavigate, useSearch } from '@tanstack/react-router'
+import { Link, useNavigate, useRouter, useSearch } from '@tanstack/react-router'
 import { useState, type FormEvent } from 'react'
 import { login } from '@/api/session'
 import { useSessionState } from '@/api/use-session'
@@ -9,6 +9,7 @@ import { Field } from './field'
 export function LoginPage() {
   const search = useSearch({ from: '/login' })
   const navigate = useNavigate()
+  const router = useRouter()
   const state = useSessionState()
   const [error, setError] = useState<string>()
   const [busy, setBusy] = useState(false)
@@ -29,7 +30,9 @@ export function LoginPage() {
     setError(undefined)
     try {
       await login(String(form.get('email')), String(form.get('password')))
-      await navigate({ to: search.redirect ?? '/files/$', params: { _splat: '' }, replace: true })
+      // The redirect is a full href (path and query, e.g. /device?code=…).
+      if (search.redirect) router.history.replace(search.redirect)
+      else await navigate({ to: '/files/$', params: { _splat: '' }, replace: true })
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {

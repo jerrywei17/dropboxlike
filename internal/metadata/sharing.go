@@ -359,15 +359,20 @@ func (s *SharingService) ListMembers(ctx context.Context, req *dbxv1.ListMembers
 		return nil, err
 	}
 	rows, err := s.M.DB.Query(ctx, `
-		SELECT m.user_id, u.email, m.role FROM namespace_members m JOIN users u ON u.user_id = m.user_id
-		WHERE m.ns_id = $1
-		ORDER BY m.role = 'owner' DESC, u.email`, req.GetNsId())
+		SELECT user_id, email, role, pending FROM (
+			SELECT m.user_id, u.email, m.role, false AS pending
+			FROM namespace_members m JOIN users u ON u.user_id = m.user_id WHERE m.ns_id = $1
+			UNION ALL
+			SELECT i.user_id, u.email, i.role, true
+			FROM namespace_invites i JOIN users u ON u.user_id = i.user_id WHERE i.ns_id = $1
+		) x
+		ORDER BY role = 'owner' DESC, pending, email`, req.GetNsId())
 	if err != nil {
 		return nil, err
 	}
 	members, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (*dbxv1.Member, error) {
 		var m dbxv1.Member
-		return &m, r.Scan(&m.UserId, &m.Email, &m.Role)
+		return &m, r.Scan(&m.UserId, &m.Email, &m.Role, &m.Pending)
 	})
 	if err != nil {
 		return nil, err
@@ -377,8 +382,8 @@ func (s *SharingService) ListMembers(ctx context.Context, req *dbxv1.ListMembers
 
 // ----------------------------------------------------------------- SetMember
 
-// SetMember adds a member, mounted right away in their root namespace,
-// or changes a member's role. Owner only.
+// SetMember changes a member's role, or invites a user who is not a
+// member yet; they become one by accepting (design.md §8.1). Owner only.
 func (s *SharingService) SetMember(ctx context.Context, req *dbxv1.SetMemberRequest) (*dbxv1.SetMemberResponse, error) {
 	p, err := auth.MustFromContext(ctx)
 	if err != nil {
@@ -390,7 +395,7 @@ func (s *SharingService) SetMember(ctx context.Context, req *dbxv1.SetMemberRequ
 	}
 	nsID := req.GetNsId()
 	var resp *dbxv1.SetMemberResponse
-	var memberRoot, seq int64
+	var memberRoot int64
 	err = pgx.BeginFunc(ctx, s.M.DB, func(tx pgx.Tx) error {
 		n, _, err := lockShared(ctx, tx, nsID, p.UserID, true)
 		if err != nil {
@@ -418,27 +423,39 @@ func (s *SharingService) SetMember(ctx context.Context, req *dbxv1.SetMemberRequ
 			resp = &dbxv1.SetMemberResponse{UserId: uid, MountPath: mount}
 			return nil
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO namespace_members (ns_id, user_id, role) VALUES ($1, $2, $3)`, nsID, uid, role); err != nil {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO namespace_invites (ns_id, user_id, role, invited_by) VALUES ($1, $2, $3, $4)
+			ON CONFLICT (ns_id, user_id) DO UPDATE SET role = excluded.role`, nsID, uid, role, p.UserID); err != nil {
 			return err
 		}
-		if _, err := lockNamespace(ctx, tx, root); err != nil {
-			return err
-		}
-		_, path, last, err := s.mountAt(ctx, tx, root, nsID, n.name, "")
-		if err != nil {
-			return err
-		}
-		seq = last
-		resp = &dbxv1.SetMemberResponse{UserId: uid, Added: true, MountPath: path}
+		resp = &dbxv1.SetMemberResponse{UserId: uid, Invited: true}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	s.M.Roles.Invalidate(ctx, nsID)
-	s.M.Log.InfoContext(ctx, "member set", "ns_id", nsID, "user_id", resp.UserId, "role", string(role), "added", resp.Added)
-	s.M.notify(ctx, memberRoot, seq)
+	s.M.Log.InfoContext(ctx, "member set", "ns_id", nsID, "user_id", resp.UserId, "role", string(role), "invited", resp.Invited)
+	if resp.Invited {
+		s.pokeRoot(ctx, memberRoot)
+	} else {
+		s.M.Roles.Invalidate(ctx, nsID)
+	}
 	return resp, nil
+}
+
+// pokeRoot tells open web pages of a root namespace's user to look again
+// (an invitation arrived or went away) without changing its journal: the
+// seq is the current one, so desktop clients do not start a round.
+func (s *SharingService) pokeRoot(ctx context.Context, rootNS int64) {
+	if s.M.Notify == nil {
+		return
+	}
+	seq, err := latestSeq(ctx, s.M.DB, rootNS)
+	if err != nil {
+		s.M.Log.WarnContext(ctx, "notify invitee", "ns_id", rootNS, "err", err)
+		return
+	}
+	s.M.Notify.Changed(context.WithoutCancel(ctx), rootNS, seq)
 }
 
 // -------------------------------------------------------------- RemoveMember
@@ -452,7 +469,9 @@ func (s *SharingService) RemoveMember(ctx context.Context, req *dbxv1.RemoveMemb
 	}
 	nsID := req.GetNsId()
 	var memberRoot, seq, target int64
+	var withdrawn bool
 	err = pgx.BeginFunc(ctx, s.M.DB, func(tx pgx.Tx) error {
+		withdrawn = false
 		n, callerRole, err := lockShared(ctx, tx, nsID, p.UserID, false)
 		if err != nil {
 			return err
@@ -474,6 +493,15 @@ func (s *SharingService) RemoveMember(ctx context.Context, req *dbxv1.RemoveMemb
 			return err
 		}
 		if tag.RowsAffected() == 0 {
+			if target != p.UserID { // the owner withdraws an invitation
+				tag, err := tx.Exec(ctx, `DELETE FROM namespace_invites WHERE ns_id = $1 AND user_id = $2`, nsID, target)
+				if err != nil {
+					return err
+				}
+				if withdrawn = tag.RowsAffected() == 1; withdrawn {
+					return nil
+				}
+			}
 			return status.Error(codes.NotFound, "not a member")
 		}
 		if memberRoot, err = rootNamespace(ctx, tx, target); err != nil {
@@ -487,6 +515,11 @@ func (s *SharingService) RemoveMember(ctx context.Context, req *dbxv1.RemoveMemb
 	})
 	if err != nil {
 		return nil, err
+	}
+	if withdrawn {
+		s.M.Log.InfoContext(ctx, "invitation withdrawn", "ns_id", nsID, "user_id", target)
+		s.pokeRoot(ctx, memberRoot)
+		return &dbxv1.RemoveMemberResponse{}, nil
 	}
 	s.M.Roles.Invalidate(ctx, nsID)
 	s.M.Log.InfoContext(ctx, "member removed", "ns_id", nsID, "user_id", target)
@@ -620,6 +653,9 @@ func (s *SharingService) Unshare(ctx context.Context, req *dbxv1.UnshareRequest)
 			resp.MembersRemoved++
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM namespace_members WHERE ns_id = $1`, nsID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM namespace_invites WHERE ns_id = $1`, nsID); err != nil {
 			return err
 		}
 

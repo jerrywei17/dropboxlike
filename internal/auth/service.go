@@ -37,6 +37,9 @@ type Service struct {
 	Signer       *Signer
 	Log          *slog.Logger
 	DefaultQuota int64
+	// WebURL is the web app's public URL; device authorization links
+	// point at its /device page (design.md §9.2). Empty: only the path.
+	WebURL string
 }
 
 func normalizeEmail(s string) (string, error) {
@@ -98,13 +101,9 @@ func (s *Service) Login(ctx context.Context, req *dbxv1.LoginRequest) (*dbxv1.To
 	if err != nil {
 		return nil, err
 	}
-	platform := strings.ToLower(req.GetPlatform())
-	if !platforms[platform] {
-		return nil, status.Error(codes.InvalidArgument, "platform must be windows, macos, linux or web")
-	}
-	name := strings.TrimSpace(req.GetDeviceName())
-	if name == "" || utf8.RuneCountInString(name) > maxDeviceName || !utf8.ValidString(name) {
-		return nil, status.Errorf(codes.InvalidArgument, "device name must be 1 to %d characters", maxDeviceName)
+	name, platform, err := checkDevice(req.GetDeviceName(), req.GetPlatform())
+	if err != nil {
+		return nil, err
 	}
 
 	var userID, rootNS int64
@@ -127,23 +126,41 @@ func (s *Service) Login(ctx context.Context, req *dbxv1.LoginRequest) (*dbxv1.To
 		return nil, status.Error(codes.Unauthenticated, "wrong email or password")
 	}
 
-	deviceID := uuid.New()
 	var resp *dbxv1.TokenResponse
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO devices (device_id, user_id, name, platform, last_seen_at)
-			VALUES ($1, $2, $3, $4, now())`, deviceID, userID, name, platform); err != nil {
-			return err
-		}
 		var err error
-		resp, err = s.issue(ctx, tx, Principal{UserID: userID, DeviceID: deviceID}, rootNS)
+		resp, err = s.newDevice(ctx, tx, userID, rootNS, name, platform)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	s.Log.InfoContext(ctx, "device logged in", "user_id", userID, "device_id", deviceID)
+	s.Log.InfoContext(ctx, "device logged in", "user_id", userID, "device_id", resp.GetDeviceId())
 	return resp, nil
+}
+
+// checkDevice validates and normalizes a new device's name and platform.
+func checkDevice(name, platform string) (string, string, error) {
+	platform = strings.ToLower(platform)
+	if !platforms[platform] {
+		return "", "", status.Error(codes.InvalidArgument, "platform must be windows, macos, linux or web")
+	}
+	name = strings.TrimSpace(name)
+	if name == "" || utf8.RuneCountInString(name) > maxDeviceName || !utf8.ValidString(name) {
+		return "", "", status.Errorf(codes.InvalidArgument, "device name must be 1 to %d characters", maxDeviceName)
+	}
+	return name, platform, nil
+}
+
+// newDevice registers a device of userID and issues its first tokens.
+func (s *Service) newDevice(ctx context.Context, tx pgx.Tx, userID, rootNS int64, name, platform string) (*dbxv1.TokenResponse, error) {
+	deviceID := uuid.New()
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO devices (device_id, user_id, name, platform, last_seen_at)
+		VALUES ($1, $2, $3, $4, now())`, deviceID, userID, name, platform); err != nil {
+		return nil, err
+	}
+	return s.issue(ctx, tx, Principal{UserID: userID, DeviceID: deviceID}, rootNS)
 }
 
 // Refresh rotates a refresh token. Presenting an already rotated token

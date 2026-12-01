@@ -20,6 +20,7 @@ import { Button } from '@/components/ui/button'
 import { AccountPage } from '@/features/account/account-page'
 import { LoginPage } from '@/features/auth/login-page'
 import { RegisterPage } from '@/features/auth/register-page'
+import { DeviceAuthPage } from '@/features/devices/device-auth-page'
 import { DevicesPage } from '@/features/devices/devices-page'
 import { FilesPage } from '@/features/files/files-page'
 import { SharedPage } from '@/features/sharing/shared-page'
@@ -111,11 +112,19 @@ const sharedRoute = createRoute({ getParentRoute: () => appRoute, path: '/shared
 const trashRoute = createRoute({ getParentRoute: () => appRoute, path: '/trash', component: TrashPage })
 const devicesRoute = createRoute({ getParentRoute: () => appRoute, path: '/devices', component: DevicesPage })
 const accountRoute = createRoute({ getParentRoute: () => appRoute, path: '/account', component: AccountPage })
+const deviceAuthRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/device',
+  validateSearch: (s: Record<string, unknown>): { code?: string } => ({
+    code: typeof s.code === 'string' ? s.code : undefined,
+  }),
+  component: DeviceAuthPage,
+})
 
 const routeTree = rootRoute.addChildren([
   loginRoute,
   registerRoute,
-  appRoute.addChildren([indexRoute, filesRoute, sharedRoute, trashRoute, devicesRoute, accountRoute]),
+  appRoute.addChildren([indexRoute, filesRoute, sharedRoute, trashRoute, devicesRoute, accountRoute, deviceAuthRoute]),
 ])
 
 export const router = createRouter({

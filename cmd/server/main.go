@@ -158,6 +158,7 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg *config.Config) error {
 	grpcSrv := rpcserver.NewAPI(rpcserver.API{
 		Log: log, DB: pool, Blobs: blobs, Signer: signer, DefaultQuota: cfg.DefaultQuotaBytes,
 		Notify: &notify.Publisher{Redis: rdb, Log: log}, Redis: rdb, Revocations: revoked,
+		WebURL: cfg.WebURL,
 	})
 	ln, err := net.Listen("tcp", cfg.GRPCAddr)
 	if err != nil {

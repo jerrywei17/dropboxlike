@@ -109,7 +109,8 @@ func TestDaemonSharedFolder(t *testing.T) {
 	e.register("bob@example.com")
 	ca := e.login("alice@example.com", "alice")
 	a := ca.startDaemon("alice")
-	b := e.login("bob@example.com", "bob").startDaemon("bob")
+	cb := e.login("bob@example.com", "bob")
+	b := cb.startDaemon("bob")
 
 	wait := func(what string, d *device, rel, content string, limit time.Duration) time.Duration {
 		t.Helper()
@@ -130,7 +131,7 @@ func TestDaemonSharedFolder(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	ns := ca.share("/Shared").GetNsId()
-	ca.setMember(ns, "bob@example.com", "editor")
+	ca.addMember(ns, cb, "editor")
 	wait("mounted", b, "Shared/x.txt", "x", 10*time.Second)
 	// Both daemons now resubscribe with the shared namespace (checked
 	// every ControlPoll).

@@ -12,6 +12,7 @@ export function invalidateNamespace(ns: string) {
 /** After sharing changes: mount points live in the root namespace. */
 export function invalidateSharing(rootNs: string, ns?: string) {
   void queryClient.invalidateQueries({ queryKey: qk.namespaces })
+  void queryClient.invalidateQueries({ queryKey: qk.invites })
   invalidateNamespace(rootNs)
   if (ns) {
     void queryClient.invalidateQueries({ queryKey: qk.members(ns) })

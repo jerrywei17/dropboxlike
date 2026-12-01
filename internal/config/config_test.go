@@ -72,12 +72,19 @@ func TestWebSettings(t *testing.T) {
 	c, err := LoadFrom(env(map[string]string{
 		"DBX_WEB_NOTIFY_URL": "ws://localhost:8081",
 		"DBX_WEB_ORIGINS":    " localhost:8080, ,localhost:5173 ",
+		"DBX_WEB_URL":        "http://localhost:8080/",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.WebNotifyURL != "ws://localhost:8081" || strings.Join(c.WebOrigins, "|") != "localhost:8080|localhost:5173" {
 		t.Errorf("web settings = %q %q", c.WebNotifyURL, c.WebOrigins)
+	}
+	if c.WebURL != "http://localhost:8080" {
+		t.Errorf("WebURL = %q", c.WebURL)
+	}
+	if _, err := LoadFrom(env(map[string]string{"DBX_WEB_URL": "localhost:8080"})); err == nil {
+		t.Error("want an error for a DBX_WEB_URL without scheme")
 	}
 }
 

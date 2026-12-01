@@ -12,6 +12,12 @@ service AuthService {
   rpc Login(LoginRequest) returns (TokenResponse);
   // Refresh rotates the refresh token: the old one stops working.
   rpc Refresh(RefreshRequest) returns (TokenResponse);
+  // StartDeviceAuth begins an OAuth2 Device Authorization Grant: the user
+  // approves the device in the web app with user_code (design.md §9.2).
+  rpc StartDeviceAuth(StartDeviceAuthRequest) returns (StartDeviceAuthResponse);
+  // PollDeviceAuth returns the tokens once the user approved. Denied:
+  // PERMISSION_DENIED. Expired, unknown or already used: NOT_FOUND.
+  rpc PollDeviceAuth(PollDeviceAuthRequest) returns (PollDeviceAuthResponse);
 }
 
 message RegisterRequest {
@@ -31,6 +37,45 @@ message LoginRequest {
   string device_name = 3;
   // windows | macos | linux | web
   string platform = 4;
+}
+
+message StartDeviceAuthRequest {
+  // As in LoginRequest; the device is created when the user approves.
+  string device_name = 1;
+  string platform = 2;
+}
+
+message StartDeviceAuthResponse {
+  // Secret: only this client knows it. Send it to PollDeviceAuth.
+  string device_code = 1;
+  // For the user to type, e.g. "BCDF-GHJK".
+  string user_code = 2;
+  // The web page that approves devices; only a path if the server does
+  // not know its public URL.
+  string verification_uri = 3;
+  // verification_uri with the code filled in.
+  string verification_uri_complete = 4;
+  // Seconds until the codes expire.
+  int32 expires_in = 5;
+  // Minimum seconds between polls.
+  int32 interval = 6;
+}
+
+message PollDeviceAuthRequest {
+  string device_code = 1;
+}
+
+message PollDeviceAuthResponse {
+  enum Status {
+    // Not approved yet; poll again after the interval.
+    PENDING = 0;
+    // Polled too early: add 5 seconds to the interval.
+    SLOW_DOWN = 1;
+    // token is set.
+    APPROVED = 2;
+  }
+  Status status = 1;
+  TokenResponse token = 2;
 }
 
 message RefreshRequest {

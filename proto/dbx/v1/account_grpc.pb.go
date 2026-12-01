@@ -19,9 +19,11 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	AccountService_GetAccount_FullMethodName   = "/dbx.v1.AccountService/GetAccount"
-	AccountService_ListDevices_FullMethodName  = "/dbx.v1.AccountService/ListDevices"
-	AccountService_RevokeDevice_FullMethodName = "/dbx.v1.AccountService/RevokeDevice"
+	AccountService_GetAccount_FullMethodName        = "/dbx.v1.AccountService/GetAccount"
+	AccountService_ListDevices_FullMethodName       = "/dbx.v1.AccountService/ListDevices"
+	AccountService_RevokeDevice_FullMethodName      = "/dbx.v1.AccountService/RevokeDevice"
+	AccountService_GetDeviceAuth_FullMethodName     = "/dbx.v1.AccountService/GetDeviceAuth"
+	AccountService_ApproveDeviceAuth_FullMethodName = "/dbx.v1.AccountService/ApproveDeviceAuth"
 )
 
 // AccountServiceClient is the client API for AccountService service.
@@ -40,6 +42,12 @@ type AccountServiceClient interface {
 	// connections are rejected right away. Revoking the calling device is
 	// logging out.
 	RevokeDevice(ctx context.Context, in *RevokeDeviceRequest, opts ...grpc.CallOption) (*RevokeDeviceResponse, error)
+	// GetDeviceAuth shows which device asks for access with a user code of
+	// the Device Authorization Grant (design.md §9.2).
+	GetDeviceAuth(ctx context.Context, in *GetDeviceAuthRequest, opts ...grpc.CallOption) (*DeviceAuthInfo, error)
+	// ApproveDeviceAuth approves (or denies) that device for the caller's
+	// account.
+	ApproveDeviceAuth(ctx context.Context, in *ApproveDeviceAuthRequest, opts ...grpc.CallOption) (*ApproveDeviceAuthResponse, error)
 }
 
 type accountServiceClient struct {
@@ -80,6 +88,26 @@ func (c *accountServiceClient) RevokeDevice(ctx context.Context, in *RevokeDevic
 	return out, nil
 }
 
+func (c *accountServiceClient) GetDeviceAuth(ctx context.Context, in *GetDeviceAuthRequest, opts ...grpc.CallOption) (*DeviceAuthInfo, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeviceAuthInfo)
+	err := c.cc.Invoke(ctx, AccountService_GetDeviceAuth_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *accountServiceClient) ApproveDeviceAuth(ctx context.Context, in *ApproveDeviceAuthRequest, opts ...grpc.CallOption) (*ApproveDeviceAuthResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ApproveDeviceAuthResponse)
+	err := c.cc.Invoke(ctx, AccountService_ApproveDeviceAuth_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AccountServiceServer is the server API for AccountService service.
 // All implementations must embed UnimplementedAccountServiceServer
 // for forward compatibility.
@@ -96,6 +124,12 @@ type AccountServiceServer interface {
 	// connections are rejected right away. Revoking the calling device is
 	// logging out.
 	RevokeDevice(context.Context, *RevokeDeviceRequest) (*RevokeDeviceResponse, error)
+	// GetDeviceAuth shows which device asks for access with a user code of
+	// the Device Authorization Grant (design.md §9.2).
+	GetDeviceAuth(context.Context, *GetDeviceAuthRequest) (*DeviceAuthInfo, error)
+	// ApproveDeviceAuth approves (or denies) that device for the caller's
+	// account.
+	ApproveDeviceAuth(context.Context, *ApproveDeviceAuthRequest) (*ApproveDeviceAuthResponse, error)
 	mustEmbedUnimplementedAccountServiceServer()
 }
 
@@ -114,6 +148,12 @@ func (UnimplementedAccountServiceServer) ListDevices(context.Context, *ListDevic
 }
 func (UnimplementedAccountServiceServer) RevokeDevice(context.Context, *RevokeDeviceRequest) (*RevokeDeviceResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RevokeDevice not implemented")
+}
+func (UnimplementedAccountServiceServer) GetDeviceAuth(context.Context, *GetDeviceAuthRequest) (*DeviceAuthInfo, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetDeviceAuth not implemented")
+}
+func (UnimplementedAccountServiceServer) ApproveDeviceAuth(context.Context, *ApproveDeviceAuthRequest) (*ApproveDeviceAuthResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ApproveDeviceAuth not implemented")
 }
 func (UnimplementedAccountServiceServer) mustEmbedUnimplementedAccountServiceServer() {}
 func (UnimplementedAccountServiceServer) testEmbeddedByValue()                        {}
@@ -190,6 +230,42 @@ func _AccountService_RevokeDevice_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AccountService_GetDeviceAuth_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetDeviceAuthRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AccountServiceServer).GetDeviceAuth(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AccountService_GetDeviceAuth_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AccountServiceServer).GetDeviceAuth(ctx, req.(*GetDeviceAuthRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AccountService_ApproveDeviceAuth_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ApproveDeviceAuthRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AccountServiceServer).ApproveDeviceAuth(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AccountService_ApproveDeviceAuth_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AccountServiceServer).ApproveDeviceAuth(ctx, req.(*ApproveDeviceAuthRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // AccountService_ServiceDesc is the grpc.ServiceDesc for AccountService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -208,6 +284,14 @@ var AccountService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RevokeDevice",
 			Handler:    _AccountService_RevokeDevice_Handler,
+		},
+		{
+			MethodName: "GetDeviceAuth",
+			Handler:    _AccountService_GetDeviceAuth_Handler,
+		},
+		{
+			MethodName: "ApproveDeviceAuth",
+			Handler:    _AccountService_ApproveDeviceAuth_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

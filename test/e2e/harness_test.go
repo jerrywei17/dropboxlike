@@ -148,6 +148,7 @@ type client struct {
 	blocks dbxv1.BlockServiceClient
 	ns     int64
 	userID int64
+	email  string
 }
 
 func (e *env) register(email string) {
@@ -176,7 +177,7 @@ func (e *env) login(email, device string) *client {
 		e.t.Fatalf("login %s: %v", email, err)
 	}
 	dir := filepath.Join(e.t.TempDir(), "config-"+device)
-	cred := &clientapi.Credentials{Server: e.addr, NotifyURL: e.notifyURL, DeviceName: device}
+	cred := &clientapi.Credentials{Server: e.addr, NotifyURL: e.notifyURL, DeviceName: device, TokenStore: clientapi.TokenStoreFile}
 	cred.FromToken(resp)
 	if err := clientapi.SaveCredentials(dir, cred); err != nil {
 		e.t.Fatal(err)
@@ -189,7 +190,7 @@ func (e *env) login(email, device string) *client {
 	return &client{
 		t: e.t, dir: dir, sess: sess, conn: cc,
 		meta: dbxv1.NewMetadataServiceClient(cc), blocks: dbxv1.NewBlockServiceClient(cc),
-		ns: resp.GetRootNsId(), userID: resp.GetUserId(),
+		ns: resp.GetRootNsId(), userID: resp.GetUserId(), email: email,
 	}
 }
 

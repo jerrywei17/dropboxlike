@@ -18,7 +18,8 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { errorText } from '@/lib/errors'
-import { namespacesQuery } from '@/queries/queries'
+import { invitesQuery, namespacesQuery } from '@/queries/queries'
+import { InviteList } from './invites'
 import { MembersDialog } from './members-dialog'
 import { useSharingMutations } from './mutations'
 import { RoleBadge } from './role'
@@ -28,18 +29,20 @@ type Pending = { kind: 'unshare' | 'leave'; ns: NamespaceInfo } | null
 export function SharedPage() {
   const { data, isPending, error } = useQuery(namespacesQuery())
   const shared = (data ?? []).filter((n) => n.kind === 'shared')
+  const { data: invites } = useQuery(invitesQuery())
   const [members, setMembers] = useState<string | null>(null)
   const [pending, setPending] = useState<Pending>(null)
 
   return (
     <>
       <PageHeader title="共用資料夾" description="你擁有或被加入的共用資料夾。在「我的檔案」中對資料夾選「分享」即可建立。" />
+      {invites && invites.length > 0 && <InviteList invites={invites} />}
       {isPending ? (
         <Skeleton className="h-40 w-full" />
       ) : error ? (
         <EmptyState icon={Users} tone="error" title="無法載入共用資料夾" description={errorText(error)} />
       ) : shared.length === 0 ? (
-        <EmptyState icon={Users} title="還沒有共用資料夾" description="分享自己的資料夾，或請別人把你加入他的共用資料夾。" />
+        <EmptyState icon={Users} title="還沒有共用資料夾" description="分享自己的資料夾，或請別人邀請你加入他的共用資料夾。" />
       ) : (
         <Table>
           <TableHeader>
@@ -133,7 +136,7 @@ function ConfirmSharing({ pending, onClose }: { pending: NonNullable<Pending>; o
       description={
         unsharing
           ? '其他成員都會失去這個資料夾（他們裝置上改過的檔案會保留）。內容與回收站會搬回你的檔案中。'
-          : '這個資料夾會從你的檔案與裝置中移除（裝置上改過的檔案會保留），其他成員不受影響。之後要擁有者重新加入你才能再存取。'
+          : '這個資料夾會從你的檔案與裝置中移除（裝置上改過的檔案會保留），其他成員不受影響。之後要擁有者重新邀請你才能再存取。'
       }
       confirmLabel={unsharing ? '取消分享' : '離開'}
       onConfirm={() => (unsharing ? unshare.mutateAsync() : removeMember.mutateAsync(''))}

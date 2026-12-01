@@ -358,10 +358,12 @@ func (x *ListMembersRequest) GetNsId() int64 {
 }
 
 type Member struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	UserId        int64                  `protobuf:"varint,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
-	Email         string                 `protobuf:"bytes,2,opt,name=email,proto3" json:"email,omitempty"`
-	Role          string                 `protobuf:"bytes,3,opt,name=role,proto3" json:"role,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	UserId int64                  `protobuf:"varint,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	Email  string                 `protobuf:"bytes,2,opt,name=email,proto3" json:"email,omitempty"`
+	Role   string                 `protobuf:"bytes,3,opt,name=role,proto3" json:"role,omitempty"`
+	// Invited but has not accepted yet: not a member, no access.
+	Pending       bool `protobuf:"varint,4,opt,name=pending,proto3" json:"pending,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -415,6 +417,13 @@ func (x *Member) GetRole() string {
 		return x.Role
 	}
 	return ""
+}
+
+func (x *Member) GetPending() bool {
+	if x != nil {
+		return x.Pending
+	}
+	return false
 }
 
 type ListMembersResponse struct {
@@ -525,10 +534,12 @@ func (x *SetMemberRequest) GetRole() string {
 type SetMemberResponse struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	UserId int64                  `protobuf:"varint,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
-	// False if only the role changed.
+	// Always false since invitations (M5c): new members are invited.
 	Added bool `protobuf:"varint,2,opt,name=added,proto3" json:"added,omitempty"`
-	// Where the new member's mount is, in their root namespace.
-	MountPath     string `protobuf:"bytes,3,opt,name=mount_path,json=mountPath,proto3" json:"mount_path,omitempty"`
+	// The member's mount in their root namespace, if any.
+	MountPath string `protobuf:"bytes,3,opt,name=mount_path,json=mountPath,proto3" json:"mount_path,omitempty"`
+	// An invitation was created or its role updated.
+	Invited       bool `protobuf:"varint,4,opt,name=invited,proto3" json:"invited,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -584,10 +595,18 @@ func (x *SetMemberResponse) GetMountPath() string {
 	return ""
 }
 
+func (x *SetMemberResponse) GetInvited() bool {
+	if x != nil {
+		return x.Invited
+	}
+	return false
+}
+
 type RemoveMemberRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	NsId  int64                  `protobuf:"varint,1,opt,name=ns_id,json=nsId,proto3" json:"ns_id,omitempty"`
-	// Empty: the caller leaves.
+	// Empty: the caller leaves. A user who is only invited: the invitation
+	// is withdrawn.
 	Email         string `protobuf:"bytes,2,opt,name=email,proto3" json:"email,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -896,6 +915,298 @@ func (x *UnshareResponse) GetMembersRemoved() int32 {
 	return 0
 }
 
+type ListInvitesRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListInvitesRequest) Reset() {
+	*x = ListInvitesRequest{}
+	mi := &file_dbx_v1_sharing_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListInvitesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListInvitesRequest) ProtoMessage() {}
+
+func (x *ListInvitesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_sharing_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListInvitesRequest.ProtoReflect.Descriptor instead.
+func (*ListInvitesRequest) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_sharing_proto_rawDescGZIP(), []int{16}
+}
+
+type Invite struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	NsId  int64                  `protobuf:"varint,1,opt,name=ns_id,json=nsId,proto3" json:"ns_id,omitempty"`
+	// The shared folder's name.
+	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	// editor | viewer
+	Role          string `protobuf:"bytes,3,opt,name=role,proto3" json:"role,omitempty"`
+	OwnerEmail    string `protobuf:"bytes,4,opt,name=owner_email,json=ownerEmail,proto3" json:"owner_email,omitempty"`
+	CreatedUnixMs int64  `protobuf:"varint,5,opt,name=created_unix_ms,json=createdUnixMs,proto3" json:"created_unix_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Invite) Reset() {
+	*x = Invite{}
+	mi := &file_dbx_v1_sharing_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Invite) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Invite) ProtoMessage() {}
+
+func (x *Invite) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_sharing_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Invite.ProtoReflect.Descriptor instead.
+func (*Invite) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_sharing_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *Invite) GetNsId() int64 {
+	if x != nil {
+		return x.NsId
+	}
+	return 0
+}
+
+func (x *Invite) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *Invite) GetRole() string {
+	if x != nil {
+		return x.Role
+	}
+	return ""
+}
+
+func (x *Invite) GetOwnerEmail() string {
+	if x != nil {
+		return x.OwnerEmail
+	}
+	return ""
+}
+
+func (x *Invite) GetCreatedUnixMs() int64 {
+	if x != nil {
+		return x.CreatedUnixMs
+	}
+	return 0
+}
+
+type ListInvitesResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Newest first.
+	Invites       []*Invite `protobuf:"bytes,1,rep,name=invites,proto3" json:"invites,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListInvitesResponse) Reset() {
+	*x = ListInvitesResponse{}
+	mi := &file_dbx_v1_sharing_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListInvitesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListInvitesResponse) ProtoMessage() {}
+
+func (x *ListInvitesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_sharing_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListInvitesResponse.ProtoReflect.Descriptor instead.
+func (*ListInvitesResponse) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_sharing_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *ListInvitesResponse) GetInvites() []*Invite {
+	if x != nil {
+		return x.Invites
+	}
+	return nil
+}
+
+type AcceptInviteRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	NsId  int64                  `protobuf:"varint,1,opt,name=ns_id,json=nsId,proto3" json:"ns_id,omitempty"`
+	// Where to mount, as in MountRequest.
+	Path          string `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AcceptInviteRequest) Reset() {
+	*x = AcceptInviteRequest{}
+	mi := &file_dbx_v1_sharing_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AcceptInviteRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AcceptInviteRequest) ProtoMessage() {}
+
+func (x *AcceptInviteRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_sharing_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AcceptInviteRequest.ProtoReflect.Descriptor instead.
+func (*AcceptInviteRequest) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_sharing_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *AcceptInviteRequest) GetNsId() int64 {
+	if x != nil {
+		return x.NsId
+	}
+	return 0
+}
+
+func (x *AcceptInviteRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+type DeclineInviteRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NsId          int64                  `protobuf:"varint,1,opt,name=ns_id,json=nsId,proto3" json:"ns_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeclineInviteRequest) Reset() {
+	*x = DeclineInviteRequest{}
+	mi := &file_dbx_v1_sharing_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeclineInviteRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeclineInviteRequest) ProtoMessage() {}
+
+func (x *DeclineInviteRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_sharing_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeclineInviteRequest.ProtoReflect.Descriptor instead.
+func (*DeclineInviteRequest) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_sharing_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *DeclineInviteRequest) GetNsId() int64 {
+	if x != nil {
+		return x.NsId
+	}
+	return 0
+}
+
+type DeclineInviteResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeclineInviteResponse) Reset() {
+	*x = DeclineInviteResponse{}
+	mi := &file_dbx_v1_sharing_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeclineInviteResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeclineInviteResponse) ProtoMessage() {}
+
+func (x *DeclineInviteResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_sharing_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeclineInviteResponse.ProtoReflect.Descriptor instead.
+func (*DeclineInviteResponse) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_sharing_proto_rawDescGZIP(), []int{21}
+}
+
 var File_dbx_v1_sharing_proto protoreflect.FileDescriptor
 
 const file_dbx_v1_sharing_proto_rawDesc = "" +
@@ -924,22 +1235,24 @@ const file_dbx_v1_sharing_proto_rawDesc = "" +
 	"namespaces\x18\x01 \x03(\v2\x15.dbx.v1.NamespaceInfoR\n" +
 	"namespaces\")\n" +
 	"\x12ListMembersRequest\x12\x13\n" +
-	"\x05ns_id\x18\x01 \x01(\x03R\x04nsId\"K\n" +
+	"\x05ns_id\x18\x01 \x01(\x03R\x04nsId\"e\n" +
 	"\x06Member\x12\x17\n" +
 	"\auser_id\x18\x01 \x01(\x03R\x06userId\x12\x14\n" +
 	"\x05email\x18\x02 \x01(\tR\x05email\x12\x12\n" +
-	"\x04role\x18\x03 \x01(\tR\x04role\"?\n" +
+	"\x04role\x18\x03 \x01(\tR\x04role\x12\x18\n" +
+	"\apending\x18\x04 \x01(\bR\apending\"?\n" +
 	"\x13ListMembersResponse\x12(\n" +
 	"\amembers\x18\x01 \x03(\v2\x0e.dbx.v1.MemberR\amembers\"Q\n" +
 	"\x10SetMemberRequest\x12\x13\n" +
 	"\x05ns_id\x18\x01 \x01(\x03R\x04nsId\x12\x14\n" +
 	"\x05email\x18\x02 \x01(\tR\x05email\x12\x12\n" +
-	"\x04role\x18\x03 \x01(\tR\x04role\"a\n" +
+	"\x04role\x18\x03 \x01(\tR\x04role\"{\n" +
 	"\x11SetMemberResponse\x12\x17\n" +
 	"\auser_id\x18\x01 \x01(\x03R\x06userId\x12\x14\n" +
 	"\x05added\x18\x02 \x01(\bR\x05added\x12\x1d\n" +
 	"\n" +
-	"mount_path\x18\x03 \x01(\tR\tmountPath\"@\n" +
+	"mount_path\x18\x03 \x01(\tR\tmountPath\x12\x18\n" +
+	"\ainvited\x18\x04 \x01(\bR\ainvited\"@\n" +
 	"\x13RemoveMemberRequest\x12\x13\n" +
 	"\x05ns_id\x18\x01 \x01(\x03R\x04nsId\x12\x14\n" +
 	"\x05email\x18\x02 \x01(\tR\x05email\"\x16\n" +
@@ -956,7 +1269,23 @@ const file_dbx_v1_sharing_proto_rawDesc = "" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x17\n" +
 	"\afile_id\x18\x02 \x01(\tR\x06fileId\x12\x14\n" +
 	"\x05moved\x18\x03 \x01(\x05R\x05moved\x12'\n" +
-	"\x0fmembers_removed\x18\x04 \x01(\x05R\x0emembersRemoved2\xf0\x03\n" +
+	"\x0fmembers_removed\x18\x04 \x01(\x05R\x0emembersRemoved\"\x14\n" +
+	"\x12ListInvitesRequest\"\x8e\x01\n" +
+	"\x06Invite\x12\x13\n" +
+	"\x05ns_id\x18\x01 \x01(\x03R\x04nsId\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
+	"\x04role\x18\x03 \x01(\tR\x04role\x12\x1f\n" +
+	"\vowner_email\x18\x04 \x01(\tR\n" +
+	"ownerEmail\x12&\n" +
+	"\x0fcreated_unix_ms\x18\x05 \x01(\x03R\rcreatedUnixMs\"?\n" +
+	"\x13ListInvitesResponse\x12(\n" +
+	"\ainvites\x18\x01 \x03(\v2\x0e.dbx.v1.InviteR\ainvites\">\n" +
+	"\x13AcceptInviteRequest\x12\x13\n" +
+	"\x05ns_id\x18\x01 \x01(\x03R\x04nsId\x12\x12\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\"+\n" +
+	"\x14DeclineInviteRequest\x12\x13\n" +
+	"\x05ns_id\x18\x01 \x01(\x03R\x04nsId\"\x17\n" +
+	"\x15DeclineInviteResponse2\xca\x05\n" +
 	"\x0eSharingService\x12F\n" +
 	"\vShareFolder\x12\x1a.dbx.v1.ShareFolderRequest\x1a\x1b.dbx.v1.ShareFolderResponse\x12O\n" +
 	"\x0eListNamespaces\x12\x1d.dbx.v1.ListNamespacesRequest\x1a\x1e.dbx.v1.ListNamespacesResponse\x12F\n" +
@@ -964,7 +1293,10 @@ const file_dbx_v1_sharing_proto_rawDesc = "" +
 	"\tSetMember\x12\x18.dbx.v1.SetMemberRequest\x1a\x19.dbx.v1.SetMemberResponse\x12I\n" +
 	"\fRemoveMember\x12\x1b.dbx.v1.RemoveMemberRequest\x1a\x1c.dbx.v1.RemoveMemberResponse\x124\n" +
 	"\x05Mount\x12\x14.dbx.v1.MountRequest\x1a\x15.dbx.v1.MountResponse\x12:\n" +
-	"\aUnshare\x12\x16.dbx.v1.UnshareRequest\x1a\x17.dbx.v1.UnshareResponseB Z\x1edropboxlike/proto/dbx/v1;dbxv1b\x06proto3"
+	"\aUnshare\x12\x16.dbx.v1.UnshareRequest\x1a\x17.dbx.v1.UnshareResponse\x12F\n" +
+	"\vListInvites\x12\x1a.dbx.v1.ListInvitesRequest\x1a\x1b.dbx.v1.ListInvitesResponse\x12B\n" +
+	"\fAcceptInvite\x12\x1b.dbx.v1.AcceptInviteRequest\x1a\x15.dbx.v1.MountResponse\x12L\n" +
+	"\rDeclineInvite\x12\x1c.dbx.v1.DeclineInviteRequest\x1a\x1d.dbx.v1.DeclineInviteResponseB Z\x1edropboxlike/proto/dbx/v1;dbxv1b\x06proto3"
 
 var (
 	file_dbx_v1_sharing_proto_rawDescOnce sync.Once
@@ -978,7 +1310,7 @@ func file_dbx_v1_sharing_proto_rawDescGZIP() []byte {
 	return file_dbx_v1_sharing_proto_rawDescData
 }
 
-var file_dbx_v1_sharing_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
+var file_dbx_v1_sharing_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
 var file_dbx_v1_sharing_proto_goTypes = []any{
 	(*ShareFolderRequest)(nil),     // 0: dbx.v1.ShareFolderRequest
 	(*ShareFolderResponse)(nil),    // 1: dbx.v1.ShareFolderResponse
@@ -996,29 +1328,42 @@ var file_dbx_v1_sharing_proto_goTypes = []any{
 	(*MountResponse)(nil),          // 13: dbx.v1.MountResponse
 	(*UnshareRequest)(nil),         // 14: dbx.v1.UnshareRequest
 	(*UnshareResponse)(nil),        // 15: dbx.v1.UnshareResponse
+	(*ListInvitesRequest)(nil),     // 16: dbx.v1.ListInvitesRequest
+	(*Invite)(nil),                 // 17: dbx.v1.Invite
+	(*ListInvitesResponse)(nil),    // 18: dbx.v1.ListInvitesResponse
+	(*AcceptInviteRequest)(nil),    // 19: dbx.v1.AcceptInviteRequest
+	(*DeclineInviteRequest)(nil),   // 20: dbx.v1.DeclineInviteRequest
+	(*DeclineInviteResponse)(nil),  // 21: dbx.v1.DeclineInviteResponse
 }
 var file_dbx_v1_sharing_proto_depIdxs = []int32{
 	3,  // 0: dbx.v1.ListNamespacesResponse.namespaces:type_name -> dbx.v1.NamespaceInfo
 	6,  // 1: dbx.v1.ListMembersResponse.members:type_name -> dbx.v1.Member
-	0,  // 2: dbx.v1.SharingService.ShareFolder:input_type -> dbx.v1.ShareFolderRequest
-	2,  // 3: dbx.v1.SharingService.ListNamespaces:input_type -> dbx.v1.ListNamespacesRequest
-	5,  // 4: dbx.v1.SharingService.ListMembers:input_type -> dbx.v1.ListMembersRequest
-	8,  // 5: dbx.v1.SharingService.SetMember:input_type -> dbx.v1.SetMemberRequest
-	10, // 6: dbx.v1.SharingService.RemoveMember:input_type -> dbx.v1.RemoveMemberRequest
-	12, // 7: dbx.v1.SharingService.Mount:input_type -> dbx.v1.MountRequest
-	14, // 8: dbx.v1.SharingService.Unshare:input_type -> dbx.v1.UnshareRequest
-	1,  // 9: dbx.v1.SharingService.ShareFolder:output_type -> dbx.v1.ShareFolderResponse
-	4,  // 10: dbx.v1.SharingService.ListNamespaces:output_type -> dbx.v1.ListNamespacesResponse
-	7,  // 11: dbx.v1.SharingService.ListMembers:output_type -> dbx.v1.ListMembersResponse
-	9,  // 12: dbx.v1.SharingService.SetMember:output_type -> dbx.v1.SetMemberResponse
-	11, // 13: dbx.v1.SharingService.RemoveMember:output_type -> dbx.v1.RemoveMemberResponse
-	13, // 14: dbx.v1.SharingService.Mount:output_type -> dbx.v1.MountResponse
-	15, // 15: dbx.v1.SharingService.Unshare:output_type -> dbx.v1.UnshareResponse
-	9,  // [9:16] is the sub-list for method output_type
-	2,  // [2:9] is the sub-list for method input_type
-	2,  // [2:2] is the sub-list for extension type_name
-	2,  // [2:2] is the sub-list for extension extendee
-	0,  // [0:2] is the sub-list for field type_name
+	17, // 2: dbx.v1.ListInvitesResponse.invites:type_name -> dbx.v1.Invite
+	0,  // 3: dbx.v1.SharingService.ShareFolder:input_type -> dbx.v1.ShareFolderRequest
+	2,  // 4: dbx.v1.SharingService.ListNamespaces:input_type -> dbx.v1.ListNamespacesRequest
+	5,  // 5: dbx.v1.SharingService.ListMembers:input_type -> dbx.v1.ListMembersRequest
+	8,  // 6: dbx.v1.SharingService.SetMember:input_type -> dbx.v1.SetMemberRequest
+	10, // 7: dbx.v1.SharingService.RemoveMember:input_type -> dbx.v1.RemoveMemberRequest
+	12, // 8: dbx.v1.SharingService.Mount:input_type -> dbx.v1.MountRequest
+	14, // 9: dbx.v1.SharingService.Unshare:input_type -> dbx.v1.UnshareRequest
+	16, // 10: dbx.v1.SharingService.ListInvites:input_type -> dbx.v1.ListInvitesRequest
+	19, // 11: dbx.v1.SharingService.AcceptInvite:input_type -> dbx.v1.AcceptInviteRequest
+	20, // 12: dbx.v1.SharingService.DeclineInvite:input_type -> dbx.v1.DeclineInviteRequest
+	1,  // 13: dbx.v1.SharingService.ShareFolder:output_type -> dbx.v1.ShareFolderResponse
+	4,  // 14: dbx.v1.SharingService.ListNamespaces:output_type -> dbx.v1.ListNamespacesResponse
+	7,  // 15: dbx.v1.SharingService.ListMembers:output_type -> dbx.v1.ListMembersResponse
+	9,  // 16: dbx.v1.SharingService.SetMember:output_type -> dbx.v1.SetMemberResponse
+	11, // 17: dbx.v1.SharingService.RemoveMember:output_type -> dbx.v1.RemoveMemberResponse
+	13, // 18: dbx.v1.SharingService.Mount:output_type -> dbx.v1.MountResponse
+	15, // 19: dbx.v1.SharingService.Unshare:output_type -> dbx.v1.UnshareResponse
+	18, // 20: dbx.v1.SharingService.ListInvites:output_type -> dbx.v1.ListInvitesResponse
+	13, // 21: dbx.v1.SharingService.AcceptInvite:output_type -> dbx.v1.MountResponse
+	21, // 22: dbx.v1.SharingService.DeclineInvite:output_type -> dbx.v1.DeclineInviteResponse
+	13, // [13:23] is the sub-list for method output_type
+	3,  // [3:13] is the sub-list for method input_type
+	3,  // [3:3] is the sub-list for extension type_name
+	3,  // [3:3] is the sub-list for extension extendee
+	0,  // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_dbx_v1_sharing_proto_init() }
@@ -1032,7 +1377,7 @@ func file_dbx_v1_sharing_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_dbx_v1_sharing_proto_rawDesc), len(file_dbx_v1_sharing_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   16,
+			NumMessages:   22,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

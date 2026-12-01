@@ -188,7 +188,11 @@ func (a *app) members(ctx context.Context, args []string) error {
 		return err
 	}
 	for _, mb := range resp.GetMembers() {
-		fmt.Fprintf(a.stdout, "%-7s  %s\n", mb.GetRole(), mb.GetEmail())
+		pending := ""
+		if mb.GetPending() {
+			pending = "  (invited, has not accepted)"
+		}
+		fmt.Fprintf(a.stdout, "%-7s  %s%s\n", mb.GetRole(), mb.GetEmail(), pending)
 	}
 	return nil
 }
@@ -215,11 +219,78 @@ func (a *app) invite(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if resp.GetAdded() {
-		fmt.Fprintf(a.stdout, "added %s as %s; it appears as %s in their files\n", fs.Arg(1), *role, resp.GetMountPath())
+	if resp.GetInvited() {
+		fmt.Fprintf(a.stdout, "invited %s as %s; the folder appears in their files once they accept\n", fs.Arg(1), *role)
 	} else {
 		fmt.Fprintf(a.stdout, "%s is now %s\n", fs.Arg(1), *role)
 	}
+	return nil
+}
+
+// invites lists the invitations to shared folders waiting for an answer.
+func (a *app) invites(ctx context.Context, args []string) error {
+	if len(args) != 0 {
+		return usageError("invites takes no arguments")
+	}
+	_, conn, err := clientapi.Connect(a.configDir)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	resp, err := dbxv1.NewSharingServiceClient(conn).ListInvites(ctx, &dbxv1.ListInvitesRequest{})
+	if err != nil {
+		return err
+	}
+	if len(resp.GetInvites()) == 0 {
+		fmt.Fprintln(a.stdout, "no invitations")
+		return nil
+	}
+	fmt.Fprintf(a.stdout, "%-8s  %-7s  %-16s  %-24s  %s\n", "NS_ID", "ROLE", "INVITED", "FROM", "FOLDER")
+	for _, i := range resp.GetInvites() {
+		fmt.Fprintf(a.stdout, "%-8d  %-7s  %-16s  %-24s  %s\n", i.GetNsId(), i.GetRole(), msTime(i.GetCreatedUnixMs()), i.GetOwnerEmail(), i.GetName())
+	}
+	fmt.Fprintln(a.stdout, "\nrun `client accept NS_ID [REMOTE_PATH]` or `client decline NS_ID`")
+	return nil
+}
+
+// answerInvite accepts (mounting the folder) or declines an invitation.
+func (a *app) answerInvite(ctx context.Context, args []string, accept bool) error {
+	name := "decline"
+	if accept {
+		name = "accept"
+	}
+	if len(args) < 1 || len(args) > 2 || (!accept && len(args) != 1) {
+		if accept {
+			return usageError("accept: want NS_ID [REMOTE_PATH]")
+		}
+		return usageError("decline: want NS_ID")
+	}
+	var ns int64
+	if _, err := fmt.Sscan(args[0], &ns); err != nil || ns <= 0 {
+		return usageError(name + ": NS_ID must be a namespace id from `client invites`")
+	}
+	_, conn, err := clientapi.Connect(a.configDir)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	sharing := dbxv1.NewSharingServiceClient(conn)
+	if !accept {
+		if _, err := sharing.DeclineInvite(ctx, &dbxv1.DeclineInviteRequest{NsId: ns}); err != nil {
+			return err
+		}
+		fmt.Fprintln(a.stdout, "invitation declined")
+		return nil
+	}
+	req := &dbxv1.AcceptInviteRequest{NsId: ns}
+	if len(args) == 2 {
+		req.Path = args[1]
+	}
+	resp, err := sharing.AcceptInvite(ctx, req)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(a.stdout, "joined; the shared folder is at %s and syncs on the next round\n", resp.GetPath())
 	return nil
 }
 
@@ -253,7 +324,7 @@ func (a *app) removeMember(ctx context.Context, args []string, leave bool) error
 	if leave {
 		fmt.Fprintf(a.stdout, "left %s; unchanged local copies are removed on the next sync, your changes are kept\n", args[0])
 	} else {
-		fmt.Fprintf(a.stdout, "removed %s from %s\n", args[1], args[0])
+		fmt.Fprintf(a.stdout, "removed %s from %s (or withdrew their invitation)\n", args[1], args[0])
 	}
 	return nil
 }

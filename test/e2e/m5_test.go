@@ -41,7 +41,7 @@ func TestUnshare(t *testing.T) {
 	a.write("Proj/sub/a.txt", "a")
 	settle(t, a, a2)
 	ns := ca.share("/Proj").GetNsId()
-	ca.setMember(ns, "bob@example.com", "editor")
+	ca.addMember(ns, cb, "editor")
 	settle(t, a, a2, b)
 	b.write("Proj/bob.txt", "b")
 	must(t, os.Remove(filepath.Join(a.root, "Proj/old.txt")))

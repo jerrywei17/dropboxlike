@@ -1,5 +1,6 @@
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { Laptop, Monitor, MonitorSmartphone, Globe } from 'lucide-react'
+import { KeyRound, MonitorSmartphone } from 'lucide-react'
+import { Link } from '@tanstack/react-router'
 import { useState } from 'react'
 import { toast } from 'sonner'
 import { accountApi } from '@/api/account'
@@ -19,8 +20,7 @@ import { queryClient } from '@/queries/client'
 import { qk } from '@/queries/keys'
 import { devicesQuery } from '@/queries/queries'
 
-const platformIcon = { web: Globe, macos: Laptop, windows: Monitor, linux: Monitor } as Record<string, typeof Globe>
-const platformLabel: Record<string, string> = { web: '瀏覽器', macos: 'macOS', windows: 'Windows', linux: 'Linux' }
+import { platformIcon, platformLabel } from './platform'
 
 /** Devices of the account; revoking one signs it out at once (design.md §9.1). */
 export function DevicesPage() {
@@ -41,7 +41,17 @@ export function DevicesPage() {
 
   return (
     <>
-      <PageHeader title="裝置" description="登入過這個帳號的電腦與瀏覽器。撤銷後該裝置會立即登出，無法再同步。" />
+      <PageHeader
+        title="裝置"
+        description="登入過這個帳號的電腦與瀏覽器。撤銷後該裝置會立即登出，無法再同步。"
+        actions={
+          <Button variant="outline" size="sm" asChild>
+            <Link to="/device" search={{}}>
+              <KeyRound /> 授權裝置
+            </Link>
+          </Button>
+        }
+      />
       {isPending ? (
         <Skeleton className="h-40 w-full" />
       ) : error ? (
@@ -61,7 +71,7 @@ export function DevicesPage() {
           <TableBody>
             {devices.map((d) => {
               const revoked = d.revokedUnixMs !== '0'
-              const Icon = platformIcon[d.platform] ?? Monitor
+              const Icon = platformIcon[d.platform] ?? MonitorSmartphone
               return (
                 <TableRow key={d.deviceId} className={cn('h-row', revoked && 'text-muted-foreground')}>
                   <TableCell className="max-w-0">

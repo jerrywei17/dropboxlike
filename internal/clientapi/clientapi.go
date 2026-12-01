@@ -25,17 +25,21 @@ import (
 	dbxv1 "dropboxlike/proto/dbx/v1"
 )
 
-// Credentials are what a logged-in client keeps between runs.
-// TODO(M5): keep the refresh token in the OS keychain (design.md §9).
+// Credentials are what a logged-in client keeps between runs. The tokens
+// are in the OS keychain when TokenStore says so; credentials.json then
+// holds only the rest (design.md §9.3).
 type Credentials struct {
 	Server            string `json:"server"`
 	TLS               bool   `json:"tls"`
 	UserID            int64  `json:"user_id"`
 	RootNSID          int64  `json:"root_ns_id"`
 	DeviceID          string `json:"device_id"`
-	AccessToken       string `json:"access_token"`
-	AccessExpiresUnix int64  `json:"access_expires_unix"`
-	RefreshToken      string `json:"refresh_token"`
+	AccessToken       string `json:"access_token,omitempty"`
+	AccessExpiresUnix int64  `json:"access_expires_unix,omitempty"`
+	RefreshToken      string `json:"refresh_token,omitempty"`
+	// TokenStore is where the tokens are: "keychain", "file", or empty for
+	// a file written before M5c.
+	TokenStore string `json:"token_store,omitempty"`
 	// NotifyURL is the notify role's base URL (ws:// or wss://).
 	NotifyURL string `json:"notify_url,omitempty"`
 	// DeviceName names this device in conflict copies.
@@ -60,13 +64,31 @@ func LoadCredentials(dir string) (*Credentials, error) {
 	if err := json.Unmarshal(b, &c); err != nil {
 		return nil, fmt.Errorf("read credentials: %w", err)
 	}
+	if c.TokenStore == TokenStoreKeychain {
+		if err := loadSecret(dir, &c); err != nil {
+			return nil, err
+		}
+	}
 	return &c, nil
 }
 
-// DeleteCredentials removes the stored credentials (logout). Missing
-// credentials are not an error.
+// DeleteCredentials removes the stored credentials (logout), keychain
+// entry included. Missing credentials are not an error.
 func DeleteCredentials(dir string) error {
-	err := os.Remove(filepath.Join(dir, credentialsFile))
+	b, err := os.ReadFile(filepath.Join(dir, credentialsFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var c Credentials
+	if json.Unmarshal(b, &c) == nil && c.TokenStore == TokenStoreKeychain {
+		if err := deleteSecret(dir); err != nil {
+			return err
+		}
+	}
+	err = os.Remove(filepath.Join(dir, credentialsFile))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -74,12 +96,20 @@ func DeleteCredentials(dir string) error {
 }
 
 // SaveCredentials writes credentials to dir atomically, readable only by
-// the current user.
+// the current user; the tokens go to the keychain if TokenStore says so
+// (an error wraps ErrKeychain when that fails).
 func SaveCredentials(dir string, c *Credentials) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(c, "", "  ")
+	onDisk := *c
+	if c.TokenStore == TokenStoreKeychain {
+		if err := saveSecret(dir, c); err != nil {
+			return err
+		}
+		onDisk.AccessToken, onDisk.AccessExpiresUnix, onDisk.RefreshToken = "", 0, ""
+	}
+	b, err := json.MarshalIndent(&onDisk, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -196,9 +226,16 @@ func (s *Session) token(ctx context.Context, force bool) (string, error) {
 	}
 	s.cred.FromToken(resp)
 	// The old refresh token is dead now; losing the new one means logging
-	// in again, so a failed save is an error.
-	if err := SaveCredentials(s.dir, s.cred); err != nil {
-		return "", fmt.Errorf("save refreshed credentials: %w", err)
+	// in again, so a failed save is an error. Credentials from before M5c
+	// move to the keychain now if there is one.
+	var err2 error
+	if s.cred.TokenStore == tokenStoreLegacy {
+		_, err2 = SaveNewCredentials(s.dir, s.cred, "auto")
+	} else {
+		err2 = SaveCredentials(s.dir, s.cred)
+	}
+	if err2 != nil {
+		return "", fmt.Errorf("save refreshed credentials: %w", err2)
 	}
 	return s.cred.AccessToken, nil
 }

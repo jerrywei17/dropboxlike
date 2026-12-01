@@ -21,6 +21,208 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type GetDeviceAuthRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Case and "-" do not matter.
+	UserCode      string `protobuf:"bytes,1,opt,name=user_code,json=userCode,proto3" json:"user_code,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetDeviceAuthRequest) Reset() {
+	*x = GetDeviceAuthRequest{}
+	mi := &file_dbx_v1_account_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetDeviceAuthRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetDeviceAuthRequest) ProtoMessage() {}
+
+func (x *GetDeviceAuthRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_account_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetDeviceAuthRequest.ProtoReflect.Descriptor instead.
+func (*GetDeviceAuthRequest) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_account_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *GetDeviceAuthRequest) GetUserCode() string {
+	if x != nil {
+		return x.UserCode
+	}
+	return ""
+}
+
+type DeviceAuthInfo struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	DeviceName    string                 `protobuf:"bytes,1,opt,name=device_name,json=deviceName,proto3" json:"device_name,omitempty"`
+	Platform      string                 `protobuf:"bytes,2,opt,name=platform,proto3" json:"platform,omitempty"`
+	CreatedUnixMs int64                  `protobuf:"varint,3,opt,name=created_unix_ms,json=createdUnixMs,proto3" json:"created_unix_ms,omitempty"`
+	ExpiresUnixMs int64                  `protobuf:"varint,4,opt,name=expires_unix_ms,json=expiresUnixMs,proto3" json:"expires_unix_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeviceAuthInfo) Reset() {
+	*x = DeviceAuthInfo{}
+	mi := &file_dbx_v1_account_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeviceAuthInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeviceAuthInfo) ProtoMessage() {}
+
+func (x *DeviceAuthInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_account_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeviceAuthInfo.ProtoReflect.Descriptor instead.
+func (*DeviceAuthInfo) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_account_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *DeviceAuthInfo) GetDeviceName() string {
+	if x != nil {
+		return x.DeviceName
+	}
+	return ""
+}
+
+func (x *DeviceAuthInfo) GetPlatform() string {
+	if x != nil {
+		return x.Platform
+	}
+	return ""
+}
+
+func (x *DeviceAuthInfo) GetCreatedUnixMs() int64 {
+	if x != nil {
+		return x.CreatedUnixMs
+	}
+	return 0
+}
+
+func (x *DeviceAuthInfo) GetExpiresUnixMs() int64 {
+	if x != nil {
+		return x.ExpiresUnixMs
+	}
+	return 0
+}
+
+type ApproveDeviceAuthRequest struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	UserCode string                 `protobuf:"bytes,1,opt,name=user_code,json=userCode,proto3" json:"user_code,omitempty"`
+	// False denies.
+	Approve       bool `protobuf:"varint,2,opt,name=approve,proto3" json:"approve,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ApproveDeviceAuthRequest) Reset() {
+	*x = ApproveDeviceAuthRequest{}
+	mi := &file_dbx_v1_account_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApproveDeviceAuthRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApproveDeviceAuthRequest) ProtoMessage() {}
+
+func (x *ApproveDeviceAuthRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_account_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApproveDeviceAuthRequest.ProtoReflect.Descriptor instead.
+func (*ApproveDeviceAuthRequest) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_account_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *ApproveDeviceAuthRequest) GetUserCode() string {
+	if x != nil {
+		return x.UserCode
+	}
+	return ""
+}
+
+func (x *ApproveDeviceAuthRequest) GetApprove() bool {
+	if x != nil {
+		return x.Approve
+	}
+	return false
+}
+
+type ApproveDeviceAuthResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ApproveDeviceAuthResponse) Reset() {
+	*x = ApproveDeviceAuthResponse{}
+	mi := &file_dbx_v1_account_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApproveDeviceAuthResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApproveDeviceAuthResponse) ProtoMessage() {}
+
+func (x *ApproveDeviceAuthResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_dbx_v1_account_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApproveDeviceAuthResponse.ProtoReflect.Descriptor instead.
+func (*ApproveDeviceAuthResponse) Descriptor() ([]byte, []int) {
+	return file_dbx_v1_account_proto_rawDescGZIP(), []int{3}
+}
+
 type GetAccountRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -29,7 +231,7 @@ type GetAccountRequest struct {
 
 func (x *GetAccountRequest) Reset() {
 	*x = GetAccountRequest{}
-	mi := &file_dbx_v1_account_proto_msgTypes[0]
+	mi := &file_dbx_v1_account_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -41,7 +243,7 @@ func (x *GetAccountRequest) String() string {
 func (*GetAccountRequest) ProtoMessage() {}
 
 func (x *GetAccountRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_dbx_v1_account_proto_msgTypes[0]
+	mi := &file_dbx_v1_account_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -54,7 +256,7 @@ func (x *GetAccountRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetAccountRequest.ProtoReflect.Descriptor instead.
 func (*GetAccountRequest) Descriptor() ([]byte, []int) {
-	return file_dbx_v1_account_proto_rawDescGZIP(), []int{0}
+	return file_dbx_v1_account_proto_rawDescGZIP(), []int{4}
 }
 
 type Account struct {
@@ -71,7 +273,7 @@ type Account struct {
 
 func (x *Account) Reset() {
 	*x = Account{}
-	mi := &file_dbx_v1_account_proto_msgTypes[1]
+	mi := &file_dbx_v1_account_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -83,7 +285,7 @@ func (x *Account) String() string {
 func (*Account) ProtoMessage() {}
 
 func (x *Account) ProtoReflect() protoreflect.Message {
-	mi := &file_dbx_v1_account_proto_msgTypes[1]
+	mi := &file_dbx_v1_account_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -96,7 +298,7 @@ func (x *Account) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Account.ProtoReflect.Descriptor instead.
 func (*Account) Descriptor() ([]byte, []int) {
-	return file_dbx_v1_account_proto_rawDescGZIP(), []int{1}
+	return file_dbx_v1_account_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *Account) GetUserId() int64 {
@@ -149,7 +351,7 @@ type ListDevicesRequest struct {
 
 func (x *ListDevicesRequest) Reset() {
 	*x = ListDevicesRequest{}
-	mi := &file_dbx_v1_account_proto_msgTypes[2]
+	mi := &file_dbx_v1_account_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -161,7 +363,7 @@ func (x *ListDevicesRequest) String() string {
 func (*ListDevicesRequest) ProtoMessage() {}
 
 func (x *ListDevicesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_dbx_v1_account_proto_msgTypes[2]
+	mi := &file_dbx_v1_account_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -174,7 +376,7 @@ func (x *ListDevicesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListDevicesRequest.ProtoReflect.Descriptor instead.
 func (*ListDevicesRequest) Descriptor() ([]byte, []int) {
-	return file_dbx_v1_account_proto_rawDescGZIP(), []int{2}
+	return file_dbx_v1_account_proto_rawDescGZIP(), []int{6}
 }
 
 type ListDevicesResponse struct {
@@ -187,7 +389,7 @@ type ListDevicesResponse struct {
 
 func (x *ListDevicesResponse) Reset() {
 	*x = ListDevicesResponse{}
-	mi := &file_dbx_v1_account_proto_msgTypes[3]
+	mi := &file_dbx_v1_account_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -199,7 +401,7 @@ func (x *ListDevicesResponse) String() string {
 func (*ListDevicesResponse) ProtoMessage() {}
 
 func (x *ListDevicesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_dbx_v1_account_proto_msgTypes[3]
+	mi := &file_dbx_v1_account_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -212,7 +414,7 @@ func (x *ListDevicesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListDevicesResponse.ProtoReflect.Descriptor instead.
 func (*ListDevicesResponse) Descriptor() ([]byte, []int) {
-	return file_dbx_v1_account_proto_rawDescGZIP(), []int{3}
+	return file_dbx_v1_account_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ListDevicesResponse) GetDevices() []*Device {
@@ -241,7 +443,7 @@ type Device struct {
 
 func (x *Device) Reset() {
 	*x = Device{}
-	mi := &file_dbx_v1_account_proto_msgTypes[4]
+	mi := &file_dbx_v1_account_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -253,7 +455,7 @@ func (x *Device) String() string {
 func (*Device) ProtoMessage() {}
 
 func (x *Device) ProtoReflect() protoreflect.Message {
-	mi := &file_dbx_v1_account_proto_msgTypes[4]
+	mi := &file_dbx_v1_account_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -266,7 +468,7 @@ func (x *Device) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Device.ProtoReflect.Descriptor instead.
 func (*Device) Descriptor() ([]byte, []int) {
-	return file_dbx_v1_account_proto_rawDescGZIP(), []int{4}
+	return file_dbx_v1_account_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *Device) GetDeviceId() string {
@@ -327,7 +529,7 @@ type RevokeDeviceRequest struct {
 
 func (x *RevokeDeviceRequest) Reset() {
 	*x = RevokeDeviceRequest{}
-	mi := &file_dbx_v1_account_proto_msgTypes[5]
+	mi := &file_dbx_v1_account_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -339,7 +541,7 @@ func (x *RevokeDeviceRequest) String() string {
 func (*RevokeDeviceRequest) ProtoMessage() {}
 
 func (x *RevokeDeviceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_dbx_v1_account_proto_msgTypes[5]
+	mi := &file_dbx_v1_account_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -352,7 +554,7 @@ func (x *RevokeDeviceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeDeviceRequest.ProtoReflect.Descriptor instead.
 func (*RevokeDeviceRequest) Descriptor() ([]byte, []int) {
-	return file_dbx_v1_account_proto_rawDescGZIP(), []int{5}
+	return file_dbx_v1_account_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *RevokeDeviceRequest) GetDeviceId() string {
@@ -372,7 +574,7 @@ type RevokeDeviceResponse struct {
 
 func (x *RevokeDeviceResponse) Reset() {
 	*x = RevokeDeviceResponse{}
-	mi := &file_dbx_v1_account_proto_msgTypes[6]
+	mi := &file_dbx_v1_account_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -384,7 +586,7 @@ func (x *RevokeDeviceResponse) String() string {
 func (*RevokeDeviceResponse) ProtoMessage() {}
 
 func (x *RevokeDeviceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_dbx_v1_account_proto_msgTypes[6]
+	mi := &file_dbx_v1_account_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -397,7 +599,7 @@ func (x *RevokeDeviceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeDeviceResponse.ProtoReflect.Descriptor instead.
 func (*RevokeDeviceResponse) Descriptor() ([]byte, []int) {
-	return file_dbx_v1_account_proto_rawDescGZIP(), []int{6}
+	return file_dbx_v1_account_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *RevokeDeviceResponse) GetRevoked() bool {
@@ -411,7 +613,19 @@ var File_dbx_v1_account_proto protoreflect.FileDescriptor
 
 const file_dbx_v1_account_proto_rawDesc = "" +
 	"\n" +
-	"\x14dbx/v1/account.proto\x12\x06dbx.v1\"\x13\n" +
+	"\x14dbx/v1/account.proto\x12\x06dbx.v1\"3\n" +
+	"\x14GetDeviceAuthRequest\x12\x1b\n" +
+	"\tuser_code\x18\x01 \x01(\tR\buserCode\"\x9d\x01\n" +
+	"\x0eDeviceAuthInfo\x12\x1f\n" +
+	"\vdevice_name\x18\x01 \x01(\tR\n" +
+	"deviceName\x12\x1a\n" +
+	"\bplatform\x18\x02 \x01(\tR\bplatform\x12&\n" +
+	"\x0fcreated_unix_ms\x18\x03 \x01(\x03R\rcreatedUnixMs\x12&\n" +
+	"\x0fexpires_unix_ms\x18\x04 \x01(\x03R\rexpiresUnixMs\"Q\n" +
+	"\x18ApproveDeviceAuthRequest\x12\x1b\n" +
+	"\tuser_code\x18\x01 \x01(\tR\buserCode\x12\x18\n" +
+	"\aapprove\x18\x02 \x01(\bR\aapprove\"\x1b\n" +
+	"\x19ApproveDeviceAuthResponse\"\x13\n" +
 	"\x11GetAccountRequest\"\xbe\x01\n" +
 	"\aAccount\x12\x17\n" +
 	"\auser_id\x18\x01 \x01(\x03R\x06userId\x12\x14\n" +
@@ -437,12 +651,14 @@ const file_dbx_v1_account_proto_rawDesc = "" +
 	"\x13RevokeDeviceRequest\x12\x1b\n" +
 	"\tdevice_id\x18\x01 \x01(\tR\bdeviceId\"0\n" +
 	"\x14RevokeDeviceResponse\x12\x18\n" +
-	"\arevoked\x18\x01 \x01(\bR\arevoked2\xdd\x01\n" +
+	"\arevoked\x18\x01 \x01(\bR\arevoked2\xfe\x02\n" +
 	"\x0eAccountService\x128\n" +
 	"\n" +
 	"GetAccount\x12\x19.dbx.v1.GetAccountRequest\x1a\x0f.dbx.v1.Account\x12F\n" +
 	"\vListDevices\x12\x1a.dbx.v1.ListDevicesRequest\x1a\x1b.dbx.v1.ListDevicesResponse\x12I\n" +
-	"\fRevokeDevice\x12\x1b.dbx.v1.RevokeDeviceRequest\x1a\x1c.dbx.v1.RevokeDeviceResponseB Z\x1edropboxlike/proto/dbx/v1;dbxv1b\x06proto3"
+	"\fRevokeDevice\x12\x1b.dbx.v1.RevokeDeviceRequest\x1a\x1c.dbx.v1.RevokeDeviceResponse\x12E\n" +
+	"\rGetDeviceAuth\x12\x1c.dbx.v1.GetDeviceAuthRequest\x1a\x16.dbx.v1.DeviceAuthInfo\x12X\n" +
+	"\x11ApproveDeviceAuth\x12 .dbx.v1.ApproveDeviceAuthRequest\x1a!.dbx.v1.ApproveDeviceAuthResponseB Z\x1edropboxlike/proto/dbx/v1;dbxv1b\x06proto3"
 
 var (
 	file_dbx_v1_account_proto_rawDescOnce sync.Once
@@ -456,29 +672,37 @@ func file_dbx_v1_account_proto_rawDescGZIP() []byte {
 	return file_dbx_v1_account_proto_rawDescData
 }
 
-var file_dbx_v1_account_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_dbx_v1_account_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_dbx_v1_account_proto_goTypes = []any{
-	(*GetAccountRequest)(nil),    // 0: dbx.v1.GetAccountRequest
-	(*Account)(nil),              // 1: dbx.v1.Account
-	(*ListDevicesRequest)(nil),   // 2: dbx.v1.ListDevicesRequest
-	(*ListDevicesResponse)(nil),  // 3: dbx.v1.ListDevicesResponse
-	(*Device)(nil),               // 4: dbx.v1.Device
-	(*RevokeDeviceRequest)(nil),  // 5: dbx.v1.RevokeDeviceRequest
-	(*RevokeDeviceResponse)(nil), // 6: dbx.v1.RevokeDeviceResponse
+	(*GetDeviceAuthRequest)(nil),      // 0: dbx.v1.GetDeviceAuthRequest
+	(*DeviceAuthInfo)(nil),            // 1: dbx.v1.DeviceAuthInfo
+	(*ApproveDeviceAuthRequest)(nil),  // 2: dbx.v1.ApproveDeviceAuthRequest
+	(*ApproveDeviceAuthResponse)(nil), // 3: dbx.v1.ApproveDeviceAuthResponse
+	(*GetAccountRequest)(nil),         // 4: dbx.v1.GetAccountRequest
+	(*Account)(nil),                   // 5: dbx.v1.Account
+	(*ListDevicesRequest)(nil),        // 6: dbx.v1.ListDevicesRequest
+	(*ListDevicesResponse)(nil),       // 7: dbx.v1.ListDevicesResponse
+	(*Device)(nil),                    // 8: dbx.v1.Device
+	(*RevokeDeviceRequest)(nil),       // 9: dbx.v1.RevokeDeviceRequest
+	(*RevokeDeviceResponse)(nil),      // 10: dbx.v1.RevokeDeviceResponse
 }
 var file_dbx_v1_account_proto_depIdxs = []int32{
-	4, // 0: dbx.v1.ListDevicesResponse.devices:type_name -> dbx.v1.Device
-	0, // 1: dbx.v1.AccountService.GetAccount:input_type -> dbx.v1.GetAccountRequest
-	2, // 2: dbx.v1.AccountService.ListDevices:input_type -> dbx.v1.ListDevicesRequest
-	5, // 3: dbx.v1.AccountService.RevokeDevice:input_type -> dbx.v1.RevokeDeviceRequest
-	1, // 4: dbx.v1.AccountService.GetAccount:output_type -> dbx.v1.Account
-	3, // 5: dbx.v1.AccountService.ListDevices:output_type -> dbx.v1.ListDevicesResponse
-	6, // 6: dbx.v1.AccountService.RevokeDevice:output_type -> dbx.v1.RevokeDeviceResponse
-	4, // [4:7] is the sub-list for method output_type
-	1, // [1:4] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	8,  // 0: dbx.v1.ListDevicesResponse.devices:type_name -> dbx.v1.Device
+	4,  // 1: dbx.v1.AccountService.GetAccount:input_type -> dbx.v1.GetAccountRequest
+	6,  // 2: dbx.v1.AccountService.ListDevices:input_type -> dbx.v1.ListDevicesRequest
+	9,  // 3: dbx.v1.AccountService.RevokeDevice:input_type -> dbx.v1.RevokeDeviceRequest
+	0,  // 4: dbx.v1.AccountService.GetDeviceAuth:input_type -> dbx.v1.GetDeviceAuthRequest
+	2,  // 5: dbx.v1.AccountService.ApproveDeviceAuth:input_type -> dbx.v1.ApproveDeviceAuthRequest
+	5,  // 6: dbx.v1.AccountService.GetAccount:output_type -> dbx.v1.Account
+	7,  // 7: dbx.v1.AccountService.ListDevices:output_type -> dbx.v1.ListDevicesResponse
+	10, // 8: dbx.v1.AccountService.RevokeDevice:output_type -> dbx.v1.RevokeDeviceResponse
+	1,  // 9: dbx.v1.AccountService.GetDeviceAuth:output_type -> dbx.v1.DeviceAuthInfo
+	3,  // 10: dbx.v1.AccountService.ApproveDeviceAuth:output_type -> dbx.v1.ApproveDeviceAuthResponse
+	6,  // [6:11] is the sub-list for method output_type
+	1,  // [1:6] is the sub-list for method input_type
+	1,  // [1:1] is the sub-list for extension type_name
+	1,  // [1:1] is the sub-list for extension extendee
+	0,  // [0:1] is the sub-list for field type_name
 }
 
 func init() { file_dbx_v1_account_proto_init() }
@@ -492,7 +716,7 @@ func file_dbx_v1_account_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_dbx_v1_account_proto_rawDesc), len(file_dbx_v1_account_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   7,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

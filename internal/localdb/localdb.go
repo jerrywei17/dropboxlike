@@ -36,6 +36,10 @@ const (
 	// KeyControlSeq changes whenever a command changes a setting the
 	// running daemon must act on; it polls it (design.md §7.7).
 	KeyControlSeq = "control_seq"
+	// KeyUpLimit and KeyDownLimit are the bandwidth limits in bytes per
+	// second; unset or 0 is unlimited (design.md §7.6). Root database only.
+	KeyUpLimit   = "up_limit"
+	KeyDownLimit = "down_limit"
 )
 
 // Block is one entry of a blocklist.
@@ -122,6 +126,14 @@ ALTER TABLE remote ADD COLUMN mount_ns INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE mounts (ns_id INTEGER PRIMARY KEY, file_id TEXT NOT NULL);
 `
 
+// schemaV4 adds downloads that can resume (design.md §7.6, M5c): done
+// holds the verified block hashes, 32 bytes each, concatenated.
+const schemaV4 = `
+CREATE TABLE partial_downloads (
+	file_id TEXT PRIMARY KEY, rev INTEGER NOT NULL, name TEXT NOT NULL,
+	done BLOB NOT NULL, updated_ms INTEGER NOT NULL);
+`
+
 // Open opens (creating if needed) the database at path.
 func Open(path string) (*DB, error) {
 	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)"
@@ -143,7 +155,7 @@ func (d *DB) migrate() error {
 	if err := d.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
 		return err
 	}
-	steps := []string{schema, schemaV2, schemaV3}
+	steps := []string{schema, schemaV2, schemaV3, schemaV4}
 	if v > len(steps) {
 		return fmt.Errorf("state database version %d is newer than this client", v)
 	}

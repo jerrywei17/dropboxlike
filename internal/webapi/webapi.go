@@ -66,6 +66,9 @@ func API(ctx context.Context, o Options) (http.Handler, error) {
 	// web client logs in through /api/web/ and keeps them in a cookie.
 	mux.Handle("/api/dbx.v1.AuthService/Login", http.NotFoundHandler())
 	mux.Handle("/api/dbx.v1.AuthService/Refresh", http.NotFoundHandler())
+	// The device grant is for desktop clients, over gRPC (design.md §9.2).
+	mux.Handle("/api/dbx.v1.AuthService/StartDeviceAuth", http.NotFoundHandler())
+	mux.Handle("/api/dbx.v1.AuthService/PollDeviceAuth", http.NotFoundHandler())
 	mux.HandleFunc("POST /api/web/login", s.login)
 	mux.HandleFunc("POST /api/web/refresh", s.refresh)
 	mux.HandleFunc("POST /api/web/logout", s.logout)

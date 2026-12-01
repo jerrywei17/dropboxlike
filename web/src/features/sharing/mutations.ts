@@ -12,7 +12,8 @@ export function useSharingMutations(nsId: string) {
   return {
     setMember: useMutation({
       mutationFn: ({ email, role }: { email: string; role: Exclude<Role, 'owner'> }) => sharingApi.setMember(nsId, email, role),
-      onSuccess: (r, { email }) => toast.success(r.added ? `已加入 ${email}` : `已更新 ${email} 的權限`),
+      onSuccess: (r, { email }) =>
+        toast.success(r.invited ? `已邀請 ${email}，對方接受後才會加入` : `已更新 ${email} 的權限`),
       onError: (err) => toastError(err, '無法更新成員'),
       onSettled: settle,
     }),
@@ -26,6 +27,18 @@ export function useSharingMutations(nsId: string) {
       mutationFn: () => sharingApi.mount(nsId),
       onSuccess: (r) => toast.success(`已加到我的檔案：${r.path}`),
       onError: (err) => toastError(err, '無法加到我的檔案'),
+      onSettled: settle,
+    }),
+    acceptInvite: useMutation({
+      mutationFn: () => sharingApi.acceptInvite(nsId),
+      onSuccess: (r) => toast.success(`已加入，資料夾在 ${r.path}`),
+      onError: (err) => toastError(err, '無法接受邀請'),
+      onSettled: settle,
+    }),
+    declineInvite: useMutation({
+      mutationFn: () => sharingApi.declineInvite(nsId),
+      onSuccess: () => toast.success('已拒絕邀請'),
+      onError: (err) => toastError(err, '無法拒絕邀請'),
       onSettled: settle,
     }),
     unshare: useMutation({
