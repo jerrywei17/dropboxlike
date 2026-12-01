@@ -40,6 +40,13 @@ type Config struct {
 	LogLevel  string // "debug", "info" (default), "warn", "error"
 
 	OTelEndpoint string
+
+	// WebNotifyURL is the notify WebSocket base URL the web client
+	// connects to (ws:// or wss://); empty makes the web client poll.
+	WebNotifyURL string
+	// WebOrigins are the host patterns (e.g. www.example.com,
+	// localhost:5173) whose pages may open notify WebSockets.
+	WebOrigins []string
 }
 
 // Blob configures the object store behind the BlobStore interface.
@@ -118,6 +125,11 @@ func LoadFrom(lookup func(string) (string, bool)) (*Config, error) {
 		LogFormat:         strings.ToLower(get("DBX_LOG_FORMAT", "json")),
 		LogLevel:          strings.ToLower(get("DBX_LOG_LEVEL", "info")),
 		OTelEndpoint:      get("DBX_OTEL_ENDPOINT", ""),
+		WebNotifyURL:      get("DBX_WEB_NOTIFY_URL", ""),
+		WebOrigins:        splitList(get("DBX_WEB_ORIGINS", "")),
+	}
+	if u := c.WebNotifyURL; u != "" && !strings.HasPrefix(u, "ws://") && !strings.HasPrefix(u, "wss://") {
+		return nil, fmt.Errorf("DBX_WEB_NOTIFY_URL: want a ws:// or wss:// URL, got %q", u)
 	}
 
 	switch c.LogFormat {
@@ -181,4 +193,15 @@ func (c *Config) RequireBlob() error {
 		return fmt.Errorf("missing required settings: %s", strings.Join(missing, ", "))
 	}
 	return nil
+}
+
+// splitList splits a comma-separated setting, dropping empty items.
+func splitList(v string) []string {
+	var out []string
+	for _, item := range strings.Split(v, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }

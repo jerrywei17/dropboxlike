@@ -8,7 +8,8 @@ VERSION ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 WITH_ENV := set -a && source ./.env && set +a &&
 
 .PHONY: help deps up down clean logs ps migrate run-api run-notify run-worker build-admin admin \
-        build build-client image test test-integration vet fmt fmt-check proto proto-tools
+        build build-client image test test-integration vet fmt fmt-check proto proto-tools \
+        web-install web-dev web-build test-web
 
 help: ## List targets
 	@grep -hE '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*## "}{printf "  %-17s %s\n",$$1,$$2}'
@@ -48,6 +49,24 @@ run-notify: .env ## Run the notify role on the host
 run-worker: .env ## Run all worker jobs on the host
 	$(WITH_ENV) DBX_HTTP_ADDR=:8082 $(GO) run ./cmd/server worker all
 
+# Web client (design.md §7.9). The server embeds web/dist, so run web-build
+# before build / run-api to get the current app; web-dev serves it with hot
+# reload on :5173 and proxies /api to run-api.
+web/node_modules: web/package.json web/pnpm-lock.yaml
+	cd web && pnpm install --frozen-lockfile
+	@touch $@
+
+web-install: web/node_modules ## Install the web client's npm dependencies (pnpm)
+
+web-dev: web/node_modules ## Vite dev server on :5173 (needs make run-api, run-notify)
+	cd web && pnpm dev
+
+web-build: web/node_modules ## Build the web client into web/dist (embedded by the api role)
+	cd web && pnpm build
+
+test-web: web/node_modules ## Web client tests (FastCDC against the Go golden file, paths)
+	cd web && pnpm test
+
 build: ## Build the server binary into bin/
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-X main.version=$(VERSION)" -o bin/server ./cmd/server
 
@@ -80,10 +99,11 @@ fmt: ## gofmt all files
 	gofmt -w .
 
 # Generated code in proto/ is committed, so only changing a .proto needs this.
-proto-tools: ## Install buf and the protoc-gen-go plugins into $(go env GOPATH)/bin
+proto-tools: ## Install buf and the protoc-gen-go / grpc-gateway plugins into $(go env GOPATH)/bin
 	$(GO) install github.com/bufbuild/buf/cmd/buf@v1.75.0
 	$(GO) install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
 	$(GO) install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
+	$(GO) install github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-grpc-gateway@v2.34.0
 
 proto: ## Lint and regenerate Go code from proto/ (needs `make proto-tools`)
 	PATH="$$($(GO) env GOPATH)/bin:$$PATH" buf lint

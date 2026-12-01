@@ -65,6 +65,10 @@ type Hub struct {
 
 	// Roles caches namespace roles; nil reads PostgreSQL every time.
 	Roles *access.Roles
+	// Origins are the host patterns of web pages allowed to connect
+	// (DBX_WEB_ORIGINS). Requests without an Origin header (desktop
+	// clients) and same-origin requests are always allowed.
+	Origins []string
 
 	mu      sync.Mutex
 	subs    map[int64]map[*conn]struct{}
@@ -224,7 +228,7 @@ func (h *Hub) subscribe(ctx context.Context, c *conn, ns int64) error {
 
 // ServeHTTP upgrades an authenticated request to a notification stream.
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	token, ok := bearerToken(r)
 	if !ok {
 		http.Error(w, "missing bearer token", http.StatusUnauthorized)
 		return
@@ -234,7 +238,10 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid or expired access token", http.StatusUnauthorized)
 		return
 	}
-	ws, err := websocket.Accept(w, r, nil)
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		Subprotocols:   []string{wire.Subprotocol},
+		OriginPatterns: h.Origins,
+	})
 	if err != nil {
 		return // Accept already wrote the response
 	}
@@ -423,4 +430,27 @@ func (c *conn) write(ctx context.Context, m wire.Message) error {
 	}
 	metrics.NotifyMessages.WithLabelValues(m.Type).Inc()
 	return nil
+}
+
+// bearerToken returns the access token of an upgrade request: the
+// Authorization header (desktop clients), or for browsers, which cannot
+// set headers on a WebSocket, the subprotocol list
+// "dbx.v1, bearer.<token>" (design.md §6.6).
+func bearerToken(r *http.Request) (string, bool) {
+	if h := r.Header.Get("Authorization"); h != "" {
+		return strings.CutPrefix(h, "Bearer ")
+	}
+	var token string
+	dbx := false
+	for _, v := range r.Header.Values("Sec-WebSocket-Protocol") {
+		for _, proto := range strings.Split(v, ",") {
+			proto = strings.TrimSpace(proto)
+			if t, ok := strings.CutPrefix(proto, wire.BearerProtocolPrefix); ok {
+				token = t
+			} else if proto == wire.Subprotocol {
+				dbx = true
+			}
+		}
+	}
+	return token, dbx && token != ""
 }

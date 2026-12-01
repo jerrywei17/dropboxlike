@@ -6,3 +6,9 @@
 
 # Build output
 /bin/
+
+# Web client: dependencies and build output (dist/.gitkeep keeps the embed pattern valid)
+/web/node_modules/
+/web/dist/*
+!/web/dist/.gitkeep
+/web/*.tsbuildinfo

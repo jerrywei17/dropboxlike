@@ -8,3 +8,10 @@ plugins:
   - local: protoc-gen-go-grpc
     out: proto
     opt: paths=source_relative
+  # REST gateway for the web client (design.md §7.9): every RPC becomes
+  # POST /<package>.<Service>/<Method> without HTTP annotations.
+  - local: protoc-gen-grpc-gateway
+    out: proto
+    opt:
+      - paths=source_relative
+      - generate_unbound_methods=true

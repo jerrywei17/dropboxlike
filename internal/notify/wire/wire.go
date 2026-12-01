@@ -6,6 +6,15 @@ package wire
 // Path is the WebSocket endpoint of the notify role.
 const Path = "/v1/notify"
 
+// Subprotocol is the WebSocket subprotocol browsers offer together with
+// BearerProtocolPrefix + access token, because they cannot send an
+// Authorization header; the server selects Subprotocol.
+const Subprotocol = "dbx.v1"
+
+// BearerProtocolPrefix prefixes the access token in the browser's
+// subprotocol list.
+const BearerProtocolPrefix = "bearer."
+
 // Message types.
 const (
 	TypeSubscribe = "subscribe" // client → server

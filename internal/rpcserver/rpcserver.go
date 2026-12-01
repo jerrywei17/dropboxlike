@@ -11,8 +11,10 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
@@ -59,6 +61,23 @@ func NewAPI(a API) *grpc.Server {
 	return srv
 }
 
+// InProcess returns a client connection to whatever is served on the
+// returned listener, without a network round trip. The REST gateway uses
+// it so every web request goes through the same interceptors as gRPC
+// clients (design.md §7.9). Pass the listener to Task.
+func InProcess() (*bufconn.Listener, *grpc.ClientConn, error) {
+	lis := bufconn.Listen(1 << 20)
+	conn, err := grpc.NewClient("passthrough:///in-process",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(16<<20), grpc.MaxCallSendMsgSize(16<<20)),
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	return lis, conn, nil
+}
+
 // New builds the gRPC server with recovery, authentication and
 // logging, in that order (outermost first). Requests rejected by
 // authentication are not logged; the logger sees the caller's principal.
@@ -71,13 +90,16 @@ func New(log *slog.Logger, signer *auth.Signer) *grpc.Server {
 	)
 }
 
-// Task serves until ctx is cancelled, then stops gracefully, forcing
-// the stop after timeout. It runs as a lifecycle task, so it keeps serving
-// while the HTTP side drains.
-func Task(log *slog.Logger, srv *grpc.Server, ln net.Listener, timeout time.Duration) func(context.Context) error {
+// Task serves on ln (and on every extra listener, such as the in-process
+// one of the REST gateway) until ctx is cancelled, then stops gracefully,
+// forcing the stop after timeout. It runs as a lifecycle task, so it keeps
+// serving while the HTTP side drains.
+func Task(log *slog.Logger, srv *grpc.Server, ln net.Listener, timeout time.Duration, extra ...net.Listener) func(context.Context) error {
 	return func(ctx context.Context) error {
-		errc := make(chan error, 1)
-		go func() { errc <- srv.Serve(ln) }()
+		errc := make(chan error, 1+len(extra))
+		for _, l := range append([]net.Listener{ln}, extra...) {
+			go func() { errc <- srv.Serve(l) }()
+		}
 		log.Info("grpc server started", "addr", ln.Addr().String())
 		select {
 		case err := <-errc:

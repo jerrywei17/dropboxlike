@@ -1,0 +1,216 @@
+/*
+ * Design tokens (design.md §7.9). Three layers; components only use layer 2
+ * and 3, never the palette directly.
+ *
+ *   1. Primitives  --palette-*, type, radius, elevation, motion, layout
+ *   2. Semantic    --background, --primary, --border, … (shadcn/ui names), light + .dark
+ *   3. Component   --file-icon-*, --dropzone-*, --quota-*, only where 2 is not enough
+ *
+ * globals.css maps them to Tailwind utilities with `@theme inline`.
+ */
+
+/* ---------------------------------------------------------------- 1. Primitives */
+:root {
+  /* Neutral: slightly cool grey. */
+  --palette-neutral-0: oklch(1 0 0);
+  --palette-neutral-50: oklch(0.985 0.002 260);
+  --palette-neutral-100: oklch(0.967 0.003 260);
+  --palette-neutral-200: oklch(0.928 0.006 260);
+  --palette-neutral-300: oklch(0.869 0.01 260);
+  --palette-neutral-400: oklch(0.707 0.015 260);
+  --palette-neutral-500: oklch(0.554 0.018 260);
+  --palette-neutral-600: oklch(0.446 0.02 260);
+  --palette-neutral-700: oklch(0.373 0.022 260);
+  --palette-neutral-800: oklch(0.279 0.02 260);
+  --palette-neutral-900: oklch(0.21 0.018 260);
+  --palette-neutral-950: oklch(0.155 0.014 260);
+
+  /* Brand: blue. */
+  --palette-brand-50: oklch(0.97 0.014 262);
+  --palette-brand-100: oklch(0.932 0.032 262);
+  --palette-brand-200: oklch(0.882 0.059 262);
+  --palette-brand-300: oklch(0.809 0.096 262);
+  --palette-brand-400: oklch(0.707 0.143 262);
+  --palette-brand-500: oklch(0.623 0.188 262);
+  --palette-brand-600: oklch(0.546 0.215 263);
+  --palette-brand-700: oklch(0.488 0.217 264);
+  --palette-brand-800: oklch(0.424 0.181 266);
+  --palette-brand-900: oklch(0.379 0.138 266);
+  --palette-brand-950: oklch(0.282 0.087 267);
+
+  /* Status hues (only the steps in use). */
+  --palette-red-50: oklch(0.971 0.013 17);
+  --palette-red-400: oklch(0.704 0.191 22);
+  --palette-red-500: oklch(0.637 0.237 25);
+  --palette-red-600: oklch(0.577 0.245 27);
+  --palette-red-950: oklch(0.258 0.092 26);
+  --palette-amber-50: oklch(0.987 0.022 95);
+  --palette-amber-400: oklch(0.828 0.189 84);
+  --palette-amber-500: oklch(0.769 0.188 70);
+  --palette-amber-600: oklch(0.666 0.179 58);
+  --palette-amber-950: oklch(0.279 0.077 46);
+  --palette-green-50: oklch(0.982 0.018 155);
+  --palette-green-400: oklch(0.792 0.209 152);
+  --palette-green-500: oklch(0.723 0.219 149);
+  --palette-green-600: oklch(0.627 0.194 149);
+  --palette-green-950: oklch(0.266 0.065 152);
+
+  /* Accent hues for file-type icons. */
+  --palette-violet-400: oklch(0.702 0.183 293);
+  --palette-violet-500: oklch(0.606 0.25 292);
+  --palette-pink-400: oklch(0.718 0.202 349);
+  --palette-pink-500: oklch(0.656 0.241 354);
+  --palette-teal-400: oklch(0.777 0.152 182);
+  --palette-teal-600: oklch(0.6 0.118 185);
+  --palette-orange-400: oklch(0.75 0.183 55);
+  --palette-orange-500: oklch(0.705 0.213 48);
+
+  /* Type. Noto Sans TC / PingFang / JhengHei cover Traditional Chinese. */
+  --font-family-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Noto Sans TC", "PingFang TC",
+    "Microsoft JhengHei", sans-serif;
+  --font-family-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+
+  /* Radius: one base, the rest derived in globals.css. */
+  --radius: 0.625rem;
+
+  /* Elevation. */
+  --elevation-1: 0 1px 2px 0 oklch(0 0 0 / 0.05);
+  --elevation-2: 0 2px 8px -2px oklch(0 0 0 / 0.08), 0 1px 3px 0 oklch(0 0 0 / 0.06);
+  --elevation-3: 0 12px 32px -8px oklch(0 0 0 / 0.18), 0 4px 8px -4px oklch(0 0 0 / 0.08);
+
+  /* Motion. */
+  --duration-fast: 120ms;
+  --duration-normal: 200ms;
+  --duration-slow: 320ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-emphasized: cubic-bezier(0.3, 0, 0, 1);
+
+  /* Layout. */
+  --layout-sidebar-width: 15rem;
+  --layout-topbar-height: 3.5rem;
+  --layout-content-max: 80rem;
+  --layout-row-height: 2.75rem;
+}
+
+/* ------------------------------------------------------- 2. Semantic (light) */
+:root {
+  --background: var(--palette-neutral-0);
+  --foreground: var(--palette-neutral-950);
+  --card: var(--palette-neutral-0);
+  --card-foreground: var(--palette-neutral-950);
+  --popover: var(--palette-neutral-0);
+  --popover-foreground: var(--palette-neutral-950);
+
+  --primary: var(--palette-brand-600);
+  --primary-foreground: var(--palette-neutral-0);
+  --secondary: var(--palette-neutral-100);
+  --secondary-foreground: var(--palette-neutral-900);
+  --muted: var(--palette-neutral-100);
+  --muted-foreground: var(--palette-neutral-500);
+  --accent: var(--palette-neutral-100);
+  --accent-foreground: var(--palette-neutral-900);
+
+  --destructive: var(--palette-red-600);
+  --destructive-foreground: var(--palette-neutral-0);
+  --destructive-subtle: var(--palette-red-50);
+  --success: var(--palette-green-600);
+  --success-foreground: var(--palette-neutral-0);
+  --success-subtle: var(--palette-green-50);
+  --warning: var(--palette-amber-600);
+  --warning-foreground: var(--palette-neutral-0);
+  --warning-subtle: var(--palette-amber-50);
+
+  --border: var(--palette-neutral-200);
+  --input: var(--palette-neutral-200);
+  --ring: var(--palette-brand-500);
+  --selection: var(--palette-brand-50);
+
+  --sidebar: var(--palette-neutral-50);
+  --sidebar-foreground: var(--palette-neutral-700);
+  --sidebar-primary: var(--palette-brand-600);
+  --sidebar-primary-foreground: var(--palette-neutral-0);
+  --sidebar-accent: var(--palette-neutral-200);
+  --sidebar-accent-foreground: var(--palette-neutral-950);
+  --sidebar-border: var(--palette-neutral-200);
+  --sidebar-ring: var(--palette-brand-500);
+}
+
+/* -------------------------------------------------------- 2. Semantic (dark) */
+.dark {
+  --background: var(--palette-neutral-950);
+  --foreground: var(--palette-neutral-50);
+  --card: var(--palette-neutral-900);
+  --card-foreground: var(--palette-neutral-50);
+  --popover: var(--palette-neutral-900);
+  --popover-foreground: var(--palette-neutral-50);
+
+  --primary: var(--palette-brand-500);
+  --primary-foreground: var(--palette-neutral-0);
+  --secondary: var(--palette-neutral-800);
+  --secondary-foreground: var(--palette-neutral-50);
+  --muted: var(--palette-neutral-800);
+  --muted-foreground: var(--palette-neutral-400);
+  --accent: var(--palette-neutral-800);
+  --accent-foreground: var(--palette-neutral-50);
+
+  --destructive: var(--palette-red-500);
+  --destructive-foreground: var(--palette-neutral-0);
+  --destructive-subtle: var(--palette-red-950);
+  --success: var(--palette-green-500);
+  --success-foreground: var(--palette-neutral-950);
+  --success-subtle: var(--palette-green-950);
+  --warning: var(--palette-amber-500);
+  --warning-foreground: var(--palette-neutral-950);
+  --warning-subtle: var(--palette-amber-950);
+
+  --border: oklch(1 0 0 / 0.1);
+  --input: oklch(1 0 0 / 0.15);
+  --ring: var(--palette-brand-400);
+  --selection: oklch(0.488 0.217 264 / 0.22);
+
+  --sidebar: var(--palette-neutral-900);
+  --sidebar-foreground: var(--palette-neutral-300);
+  --sidebar-primary: var(--palette-brand-500);
+  --sidebar-primary-foreground: var(--palette-neutral-0);
+  --sidebar-accent: var(--palette-neutral-800);
+  --sidebar-accent-foreground: var(--palette-neutral-50);
+  --sidebar-border: oklch(1 0 0 / 0.1);
+  --sidebar-ring: var(--palette-brand-400);
+
+  --elevation-1: 0 1px 2px 0 oklch(0 0 0 / 0.4);
+  --elevation-2: 0 2px 8px -2px oklch(0 0 0 / 0.5), 0 1px 3px 0 oklch(0 0 0 / 0.4);
+  --elevation-3: 0 12px 32px -8px oklch(0 0 0 / 0.7), 0 4px 8px -4px oklch(0 0 0 / 0.5);
+}
+
+/* --------------------------------------------------------------- 3. Component */
+:root {
+  --file-icon-folder: var(--palette-brand-500);
+  --file-icon-shared: var(--palette-violet-500);
+  --file-icon-doc: var(--palette-brand-600);
+  --file-icon-image: var(--palette-pink-500);
+  --file-icon-archive: var(--palette-amber-600);
+  --file-icon-code: var(--palette-teal-600);
+  --file-icon-media: var(--palette-orange-500);
+  --file-icon-other: var(--palette-neutral-400);
+
+  --dropzone-border: var(--palette-brand-400);
+  --dropzone-background: oklch(0.623 0.188 262 / 0.08);
+
+  --quota-track: var(--muted);
+  --quota-fill: var(--primary);
+  --quota-fill-warning: var(--warning);
+  --quota-fill-danger: var(--destructive);
+}
+
+.dark {
+  --file-icon-folder: var(--palette-brand-400);
+  --file-icon-shared: var(--palette-violet-400);
+  --file-icon-doc: var(--palette-brand-300);
+  --file-icon-image: var(--palette-pink-400);
+  --file-icon-archive: var(--palette-amber-400);
+  --file-icon-code: var(--palette-teal-400);
+  --file-icon-media: var(--palette-orange-400);
+  --file-icon-other: var(--palette-neutral-500);
+
+  --dropzone-background: oklch(0.707 0.143 262 / 0.12);
+}

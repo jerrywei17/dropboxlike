@@ -4,7 +4,7 @@
 
 ## 專案現況
 
-Dropbox-like 多裝置文件同步系統（中型規模：數千～數萬用戶）。M0（開發環境）、M1（單裝置上傳下載）、M2（多裝置同步：journal、通知、三棵樹 Planner、daemon，design.md §7.8）已完成；**M3（衝突與版本）** 已實作：§6.4 全部衝突情境的 e2e、版本歷史與回收站（`ListRevisions` / `RestoreRevision` / `ListDeleted`，§6.7）、資料夾刪除帶 `cursor` 防止刪掉沒看過的變更、`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除的確認 / 拒絕流程。**M4（分享資料夾）** 已實作：`SharingService`（分享、成員、掛載，design.md §8.1）、掛載點是成員 root namespace 中帶 `mount_ns_id` 的資料夾列、客戶端每個 namespace 一個引擎（`Syncer`，§8.4）、viewer 唯讀規劃、多 namespace 通知訂閱。M5 分成兩步：**M5a（營運）** 已實作：worker 的版本清理 / block GC / 對帳（design.md §10.3）、`journal_floor`（§5.3）、`AccountService` 裝置管理與即時撤銷（§9.1）、`Unshare`（§8.1）、角色快取（§8.2）、Prometheus 指標與告警規則（§11.4）、`cmd/admin`（§13.4）。下一步是 **M5b（Web）**：REST gateway、React + Vite SPA（embed 進 api）、邀請流程、Device Authorization Grant、keychain、客戶端限速與傳輸佇列持久化。
+Dropbox-like 多裝置文件同步系統（中型規模：數千～數萬用戶）。M0（開發環境）、M1（單裝置上傳下載）、M2（多裝置同步：journal、通知、三棵樹 Planner、daemon，design.md §7.8）已完成；**M3（衝突與版本）** 已實作：§6.4 全部衝突情境的 e2e、版本歷史與回收站（`ListRevisions` / `RestoreRevision` / `ListDeleted`，§6.7）、資料夾刪除帶 `cursor` 防止刪掉沒看過的變更、`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除的確認 / 拒絕流程。**M4（分享資料夾）** 已實作：`SharingService`（分享、成員、掛載，design.md §8.1）、掛載點是成員 root namespace 中帶 `mount_ns_id` 的資料夾列、客戶端每個 namespace 一個引擎（`Syncer`，§8.4）、viewer 唯讀規劃、多 namespace 通知訂閱。M5 分成兩步：**M5a（營運）** 已實作：worker 的版本清理 / block GC / 對帳（design.md §10.3）、`journal_floor`（§5.3）、`AccountService` 裝置管理與即時撤銷（§9.1）、`Unshare`（§8.1）、角色快取（§8.2）、Prometheus 指標與告警規則（§11.4）、`cmd/admin`（§13.4）。**M5b（Web）** 已實作（design.md §7.9）：api 內的 REST gateway（grpc-gateway，經 in-process gRPC 連線）、HttpOnly cookie 的 Web session、React SPA（embed 進 api）、瀏覽器端 FastCDC 上傳（與 Go 以 golden 檔對齊）、notify 的瀏覽器認證（subprotocol）。下一步是 **M5c**：邀請流程、Device Authorization Grant、keychain、客戶端限速與傳輸佇列持久化。
 完整設計見 `docs/design.md`，實作前先讀相關章節；設計若需變更，先更新文檔再改程式。
 
 - 溝通與文檔使用繁體中文；程式碼、識別字、commit message 使用英文。
@@ -14,7 +14,8 @@ Dropbox-like 多裝置文件同步系統（中型規模：數千～數萬用戶�
 - Go（伺服器與桌面客戶端，同一個 monorepo）
 - PostgreSQL（metadata，以 `ns_id` hash 分區）、Redis（通知 Pub/Sub + 快取）、物件儲存（本地 MinIO / 正式 GCS）
 - gRPC（客戶端 ↔ 伺服器）、REST/JSON（Web，經 grpc-gateway）、WebSocket（變更通知）
-- 主要套件：`grpc-go`、`pgx`、`go-redis`、`minio-go`、`fsnotify`、`modernc.org/sqlite`（純 Go，不用 CGO）、`klauspost/compress/zstd`、`log/slog`、`prometheus/client_golang`
+- 主要套件：`grpc-go`、`grpc-gateway`、`pgx`、`go-redis`、`minio-go`、`fsnotify`、`modernc.org/sqlite`（純 Go，不用 CGO）、`klauspost/compress/zstd`、`log/slog`、`prometheus/client_golang`
+- Web（`web/`，pnpm）：React 19 + Vite + TypeScript、Tailwind CSS v4、shadcn/ui（Radix）、TanStack Query（伺服器狀態快取）與 TanStack Router
 
 ## 執行環境
 
@@ -57,12 +58,14 @@ internal/syncengine         Planner（純函式）、Schedule、執行器、同�
 internal/syncignore         .syncignore（gitignore 語法、不分大小寫）的比對
 internal/watcher            fsnotify（遞迴加 watch、debounce）；只負責觸發輪次
 internal/localdb            客戶端 SQLite（remote / synced / local_index / excluded / mounts / meta）
+internal/webapi             api 角色的 Web 部分：REST gateway（/api/dbx.v1.<Service>/<Method>）、/api/web/* session、SPA 與 CSP
 internal/{config,logging,lifecycle,database}  共用基礎（已建立）
 internal/blobstore          BlobStore 介面 + s3/（已建立）、gcs/（M6）
 internal/notify             Redis 發布、notify 角色的 WebSocket hub；notify/wire 是客戶端共用的訊息格式
 internal/worker             versions（版本與回收站清理）、gc（block GC）、reconcile（物件對帳）；advisory lock 防重複
 internal/metrics            Prometheus 指標定義；每個角色的 HTTP port 提供 /metrics
-proto/dbx/v1                protobuf 定義與產生的 Go 程式碼（產生的程式碼有 commit）
+proto/dbx/v1                protobuf 定義與產生的 Go 程式碼（含 *.pb.gw.go，產生的程式碼有 commit）
+web/                        Web 前端（見下方「Web 前端」）；web/dist 由 web/embed.go embed 進 server
 migrations/                 SQL migrations（goose，embed 進 binary）
 test/e2e/                   多客戶端同步情境測試
 deploy/compose.yaml         本地開發環境（profile app：伺服器角色；profile obs：Prometheus :9090）
@@ -87,6 +90,9 @@ make proto             # 改了 .proto 後重新產生（先 make proto-tools �
 make build-client      # 編譯客戶端到 bin/client
 make admin ARGS="user show a@example.com"   # host 上跑 admin CLI；容器內是 docker compose exec api /admin ...
 go test ./internal/lifecycle -run TestReadyz   # 跑單一測試
+make web-build         # 建置 Web 前端到 web/dist（make run-api / build 會 embed 它）
+make web-dev           # Vite :5173（/api 代理到 run-api；即時更新另需 run-notify）
+make test-web          # 前端測試（FastCDC 對 Go golden 檔、路徑）
 ```
 
 客戶端（伺服器 gRPC 在 `localhost:8443`，h2c 明文；notify 在 `ws://localhost:8081`，login 時預設由 `--server` 推得；密碼可用 `DBX_PASSWORD` 給）：
@@ -115,7 +121,16 @@ worker：`server worker versions|gc|reconcile|all`（常駐迴圈，預設每天
 
 整合測試以環境變數開關：`DBX_TEST_S3=1`（MinIO）、`DBX_TEST_DATABASE_URL`（會刪光該資料庫的表，只能指向測試用資料庫）。需要資料庫的新測試用 `pgtest.New(t)`，它會在同一個 server 上建立獨立的資料庫，避免和 migration 測試互刪表。`test/e2e` 兩個變數都要；通知相關測試（`TestNotifyService`、`TestDaemonConvergence`、`TestDeviceRevocation`）與 `internal/access` 的角色快取測試另需 `DBX_REDIS_URL`（`make test-integration` 會從 `.env` 帶入）。e2e 的物件一律放在 `e2e/<uuid>/` 前綴下（`blobstore.Prefixed`），不會碰到開發環境 bucket 裡的 `blocks/`；新的 e2e 測試要用 `env.blobs`，不要自己 `s3.New`。worker 相關測試用 `env.worker(ahead)` 把時鐘往前撥，不必等 30 天。
 
-同步引擎的測試：`internal/syncengine` 的 `TestPlan` 是三方比對的表格測試（新規則先加一列；忽略 / 排除規則在 `TestPlanIgnoreAndExclude`，掛載點與 viewer 唯讀規則在 `TestPlanMountsAndReadOnly`）；`test/e2e` 的 `TestSharingServer`（分享語意與權限）與 `TestSharedFolderSync`（三個用戶協作，M4 完成標準）；`test/e2e` 的 `TestConflictScenarios` 逐一跑 §6.4 的衝突情境並檢查零遺失（新情境加一列）；`test/e2e` 的 `TestWorkerCleanup`（版本清理、GC、漂移修復、對帳、GC 中途當掉的情境）、`TestUnshare`（M5a：取消分享後 owner 裝置不重傳）、`TestDeviceRevocation`；`test/e2e` 的 `TestSyncProperty` 是隨機多裝置操作的性質測試，`DBX_PROPERTY_SEEDS=200` 跑更多種子、`DBX_PROPERTY_SEED=k` 重跑失敗的種子（失敗時會印出操作序列與三棵樹）。
+同步引擎的測試：`internal/syncengine` 的 `TestPlan` 是三方比對的表格測試（新規則先加一列；忽略 / 排除規則在 `TestPlanIgnoreAndExclude`，掛載點與 viewer 唯讀規則在 `TestPlanMountsAndReadOnly`）；`test/e2e` 的 `TestSharingServer`（分享語意與權限）與 `TestSharedFolderSync`（三個用戶協作，M4 完成標準）；`test/e2e` 的 `TestConflictScenarios` 逐一跑 §6.4 的衝突情境並檢查零遺失（新情境加一列）；`test/e2e` 的 `TestWorkerCleanup`（版本清理、GC、漂移修復、對帳、GC 中途當掉的情境）、`TestUnshare`（M5a：取消分享後 owner 裝置不重傳）、`TestDeviceRevocation`；`test/e2e` 的 `TestWebGateway`（gateway、cookie session、瀏覽器式上傳下載）與 `TestWebNotifySubprotocol`；`test/e2e` 的 `TestSyncProperty` 是隨機多裝置操作的性質測試，`DBX_PROPERTY_SEEDS=200` 跑更多種子、`DBX_PROPERTY_SEED=k` 重跑失敗的種子（失敗時會印出操作序列與三棵樹）。
+
+## Web 前端（M5b，design.md §7.9）
+
+- **結構**：`components/ui/` 是 shadcn/ui 產生的元件（用 `pnpm dlx shadcn@latest add <name>` 加新的，只依賴 tokens）；`components/` 是跨功能的組合元件；`features/<領域>/` 各自的頁面、元件與 mutation，**不 import 其他 feature 的內部檔案**（要共用就搬到 `components/`，或經該 feature 的 `index.ts`）；`api/` 每個 RPC 一個函式；`queries/` 是唯一定義 query key 的地方（`keys.ts`），mutation 成功後用 `invalidate.ts` 讓受影響的 namespace 失效。
+- **Design tokens**（`styles/tokens.css`）三層：原始 `--palette-*` → 語意（shadcn 命名，亮 / 暗兩組）→ 元件（`--file-icon-*` 等）；`globals.css` 以 `@theme inline` 對應成 utility。元件只用語意層與元件層，不直接用 palette 或寫死顏色。
+- **protojson**：int64 是字串（id 保持字串，顯示時再 `Number()`），bytes 是 base64。
+- **FastCDC 是儲存格式**：`web/src/transfer/fastcdc.ts` 必須與 `internal/chunker` 切出相同的 block；兩邊都對 `internal/chunker/testdata/web_golden.json` 測試，不可只改一邊。
+- refresh token 只在 HttpOnly cookie；refresh 一律經 `api/session.ts`（Web Locks 跨分頁序列化，否則會觸發重用偵測撤銷裝置）。
+- 寫入操作帶畫面上看到的 `parent_rev`（刪資料夾另帶列出時的 cursor），`CONFLICT` 時回報並重新整理，不自動覆蓋。
 
 ## 不可違反的設計原則
 

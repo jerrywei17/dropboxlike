@@ -6,3 +6,5 @@ bin
 docs
 deploy
 **/*_test.go
+web/node_modules
+web/dist

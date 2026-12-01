@@ -35,7 +35,9 @@ import (
 	"dropboxlike/internal/notify"
 	"dropboxlike/internal/notify/wire"
 	"dropboxlike/internal/rpcserver"
+	"dropboxlike/internal/webapi"
 	"dropboxlike/internal/worker"
+	"dropboxlike/web"
 )
 
 // version is set at build time with -ldflags "-X main.version=<sha>".
@@ -44,7 +46,8 @@ var version = "dev"
 const usage = `usage: server <command> [args]
 
 commands:
-  api                         gRPC API (Auth, Account, Metadata, Sharing, Block)
+  api                         gRPC API (Auth, Account, Metadata, Sharing, Block),
+                              REST gateway and web client on the HTTP port
   notify                      WebSocket change notifications
   worker versions|gc|reconcile|all [--once]
                               background jobs; loops unless --once
@@ -161,10 +164,24 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg *config.Config) error {
 		return fmt.Errorf("listen %s: %w", cfg.GRPCAddr, err)
 	}
 
-	// The REST gateway for the web client is added in M5b.
-	s := server(log, cfg, http.NewServeMux(), health)
+	// The web client: REST gateway over an in-process gRPC connection,
+	// session endpoints and the SPA (design.md §7.9).
+	inproc, conn, err := rpcserver.InProcess()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	api, err := webapi.API(ctx, webapi.Options{Conn: conn, Log: log, NotifyURL: cfg.WebNotifyURL})
+	if err != nil {
+		return err
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/api/", api)
+	mux.Handle("/", webapi.SPA(web.Dist(), []string{cfg.WebNotifyURL, blobOrigin(cfg)}))
+
+	s := server(log, cfg, mux, health)
 	s.Tasks = append(s.Tasks,
-		rpcserver.Task(log, grpcSrv, ln, cfg.ShutdownTimeout),
+		rpcserver.Task(log, grpcSrv, ln, cfg.ShutdownTimeout, inproc),
 		func(ctx context.Context) error { return revoked.Run(ctx, pool, rdb, log) })
 	return s.Run(ctx)
 }
@@ -211,6 +228,7 @@ func runNotify(ctx context.Context, log *slog.Logger, cfg *config.Config) error 
 	}
 	hub := notify.NewHub(rdb, pool, signer, log)
 	hub.Roles = &access.Roles{DB: pool, Redis: rdb, Log: log}
+	hub.Origins = cfg.WebOrigins
 	revoked.OnRevoke = hub.KickDevice
 	mux := http.NewServeMux()
 	mux.Handle("GET "+wire.Path, hub)
@@ -302,6 +320,15 @@ func openRedis(url string) (*redis.Client, error) {
 		return nil, fmt.Errorf("redis: parse DBX_REDIS_URL: %w", err)
 	}
 	return redis.NewClient(opts), nil
+}
+
+// blobOrigin is where presigned URLs point, which the web client's CSP
+// must allow it to connect to.
+func blobOrigin(cfg *config.Config) string {
+	if cfg.Blob.Backend == "gcs" {
+		return "https://storage.googleapis.com"
+	}
+	return cfg.Blob.PublicEndpoint
 }
 
 func openBlobStore(cfg *config.Config) (blobstore.BlobStore, error) {

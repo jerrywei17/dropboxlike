@@ -85,7 +85,7 @@ services:
       <<: *app-env
       DBX_HTTP_ADDR: ":8080"
       DBX_GRPC_ADDR: ":8443"
-    ports: ["8080:8080", "8443:8443"]   # HTTP (/healthz, /readyz, /metrics; REST in M5b), gRPC (h2c)
+    ports: ["8080:8080", "8443:8443"]   # HTTP (web client, REST gateway /api/, /healthz, /readyz, /metrics), gRPC (h2c)
 
   notify:
     <<: *app

@@ -2,7 +2,7 @@
 
 | 項目 | 內容 |
 |------|------|
-| 狀態 | 草稿 v0.3（M1–M4 決定事項已併入） |
+| 狀態 | 草稿 v0.4（M1–M5a 決定事項已併入，M5b 見 §7.9） |
 | 日期 | 2026-12-01 |
 | 目標規模 | 中型多用戶（數千～數萬用戶，可水平擴展） |
 | 技術棧 | Go（伺服器與客戶端）、PostgreSQL、Redis、S3 相容物件儲存 |
@@ -388,7 +388,7 @@ sequenceDiagram
 - WebSocket 斷線時，客戶端退回每 60 秒輪詢 `ListChanges`；重連後立即拉一次補齊。
 - **Redis 頻道**：每個 namespace 一個頻道 `dbx:ns:{ns_id}`，內容是該次寫入 transaction 的最後一個 seq（十進位字串）。Metadata Service 在 transaction **commit 之後**發布；發布失敗只記日誌，不影響寫入結果（通知只是提示）。
 - **Notification Service**：每個實例只 `SUBSCRIBE` 目前有本地訂閱者的 namespace 頻道（第一個訂閱者出現時訂閱，最後一個離開時取消）。客戶端訂閱時，伺服器檢查其對該 namespace 的讀取權限，並**立即回送一次該 namespace 目前的 latest_seq**，補上「連線建立前」的空窗。
-- **WebSocket 驗證**：升級請求帶 `Authorization: Bearer <access_token>`（與 gRPC 相同的 JWT）。access token 到期時伺服器以 close code `4001` 關閉連線，客戶端換新 token 後重連。裝置被撤銷時（§9.1），notify 立即以 close code `4003` 關閉該裝置的連線，之後的重連因 refresh 失敗而無法成功。Web 前端（M5b）無法設定 header，屆時另議（例如 `Sec-WebSocket-Protocol` 帶 token）。
+- **WebSocket 驗證**：升級請求帶 `Authorization: Bearer <access_token>`（與 gRPC 相同的 JWT）。access token 到期時伺服器以 close code `4001` 關閉連線，客戶端換新 token 後重連。裝置被撤銷時（§9.1），notify 立即以 close code `4003` 關閉該裝置的連線，之後的重連因 refresh 失敗而無法成功。Web 前端無法設定 header，改以 `Sec-WebSocket-Protocol` 帶 token（M5b，§6.6、§7.9）。
 - **活性**：伺服器每 30 秒送 `{"type":"ping"}`；客戶端 75 秒內沒收到任何訊息就視為斷線並重連（指數退避 1s → 60s）。SIGTERM 時伺服器先送 `{"type":"reconnect"}`，再以 close code `1001`（going away）關閉所有連線；客戶端隨機延遲 0–10 秒後重連到其他實例（§12.2）。
 
 ### 6.2 上傳流程
@@ -458,7 +458,7 @@ sequenceDiagram
 
 ### 6.6 API 定義
 
-客戶端使用 **gRPC**（HTTP/2、protobuf、雙向串流）；Web 前端使用 **REST/JSON**（由 gateway 以 grpc-gateway 轉換）。
+客戶端使用 **gRPC**（HTTP/2、protobuf、雙向串流）；Web 前端使用 **REST/JSON**（由 api 內的 grpc-gateway 轉換，路徑與 JSON 格式見 §7.9）。
 
 實際定義以 `proto/dbx/v1/*.proto` 為準，以下為摘要。路徑一律 NFC、以 `/` 開頭；錯誤以 gRPC status 回報（`InvalidArgument`、`NotFound`、`PermissionDenied`、`FailedPrecondition`、`Unauthenticated`），只有同步流程要處理的結果（`NEED_BLOCKS`、`CONFLICT`、`QUOTA_EXCEEDED`）放在回應的 status 欄位。
 
@@ -642,6 +642,8 @@ message DeletedEntry {
 
 close code：`4001` access token 到期（換新 token 後重連）、`4003` 裝置已被撤銷（M5a）、`1001` 伺服器關閉、`1013` Redis 不可用（客戶端改為輪詢）。
 
+認證：桌面客戶端用 `Authorization: Bearer <access_token>` header；瀏覽器不能自訂 WebSocket header，改用 subprotocol `Sec-WebSocket-Protocol: dbx.v1, bearer.<access_token>`，伺服器回應選擇 `dbx.v1`。瀏覽器的連線另檢查 `Origin` 必須符合 `DBX_WEB_ORIGINS`（M5b，§7.9）。
+
 ### 6.7 版本歷史與回收站（M3）
 
 刪除與修改都不會真的丟掉內容：`file_revisions` 保留每一個版本，刪除只把 `files` 標成 `is_deleted`。版本歷史與回收站都建立在這兩點上。
@@ -824,7 +826,86 @@ daemon（`client sync LOCAL_DIR`）以「同步輪次」為單位運作，每輪
 
 **觸發輪次**：fsnotify 事件（debounce 500 ms）、通知 `latest_seq > cursor`、WebSocket 斷線時每 60 秒、每 10 分鐘兜底、上一輪有 busy 檔案或失敗（退避 1s → 5 分鐘）。
 
-M3 加入：`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除確認流程（上方步驟 5）、版本歷史與回收站（§6.7）。M4 加入：多 namespace（§8.4）——每個 namespace 一個引擎與一個狀態檔。尚未實作：傳輸佇列持久化與限速（M5b）。
+M3 加入：`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除確認流程（上方步驟 5）、版本歷史與回收站（§6.7）。M4 加入：多 namespace（§8.4）——每個 namespace 一個引擎與一個狀態檔。尚未實作：傳輸佇列持久化與限速（M5c）。
+
+### 7.9 Web 客戶端（M5b）
+
+瀏覽器中的 Web 版：瀏覽、上傳、下載、改名 / 移動、刪除、版本歷史、回收站、分享資料夾與成員、裝置與帳號。它**不是同步客戶端**：沒有 Local tree，每個操作直接對伺服器做一次（帶 `parent_rev`，衝突時回報而不覆蓋），所以不需要三棵樹。
+
+**技術**：React + Vite + TypeScript、Tailwind CSS v4、shadcn/ui（Radix 元件的原始碼放進 repo，可自由修改）、TanStack Query（伺服器狀態快取）、TanStack Router（型別安全的路由）。原始碼在 `web/`，`pnpm build` 的結果 `web/dist` 由 api 以 Go embed 提供（`web/embed.go`），所以仍是同一個 image；Dockerfile 多一個 node 建置階段。開發時 `make web-dev` 起 Vite（:5173），`/api` 代理到 host 上的 api（:8080）。
+
+**REST gateway**（api 的 HTTP port，`/api/` 之下）：
+
+- grpc-gateway 以 `generate_unbound_methods` 產生，不在 proto 加 HTTP 註記：每個 RPC 對應 `POST /api/dbx.v1.<Service>/<Method>`，body 是請求訊息的 JSON。gateway 經同一個 process 內的 in-memory 連線（`bufconn`）呼叫 gRPC server，所以認證、角色檢查、日誌、指標、撤銷都走原本的 interceptor，沒有第二套邏輯。
+- JSON 是 protojson：欄位 lowerCamelCase、**int64 是字串**、bytes 是標準 base64、enum 是名稱、預設值也輸出。server streaming（`ListFolder`）回 NDJSON，每行 `{"result": {...}}` 或 `{"error": {...}}`。錯誤回 HTTP 狀態碼（gRPC code 對應）與 `{"code", "message"}`。
+- `AuthService.Login` / `Refresh` **不經 gateway 開放**（回 404），refresh token 永遠不出現在 JavaScript 讀得到的回應中；Web 改用下方的 `/api/web/*`。`Register` 照常開放。
+
+**Session（refresh token 放 HttpOnly cookie）**：
+
+| 端點 | 作用 |
+|------|------|
+| `POST /api/web/login` | `{email, password}` → `AuthService.Login`（`platform = web`，裝置名稱由 User-Agent 推得，如「Chrome on Windows」）。refresh token 寫入 cookie，回應只有 access token 與 user / root ns / device id |
+| `POST /api/web/refresh` | 用 cookie 的 refresh token 輪換，回新的 access token 並更新 cookie；沒有 cookie 回 204（首次造訪不是錯誤），token 被拒時清除 cookie 回 401 |
+| `POST /api/web/logout` | 帶 access token：`RevokeDevice(自己)`（§9.1），並清除 cookie |
+| `GET /api/web/config` | 前端需要的公開設定：notify 的 WebSocket URL |
+
+- cookie：`dbx_refresh`、`HttpOnly`、`SameSite=Strict`、`Path=/api/web`、Max-Age = refresh token 有效期（90 天）；請求是 HTTPS（`r.TLS` 或負載平衡器的 `X-Forwarded-Proto: https`）時加 `Secure`。
+- CSRF：除了 `SameSite=Strict`，`/api/web/*` 的 POST 必須帶 `X-DBX-Web: 1` header（跨站表單送不出自訂 header，跨站 fetch 會被 CORS preflight 擋下）。
+- access token 只放在記憶體。每個分頁各自持有 access token，但 refresh 會輪換 cookie，兩個分頁同時用同一個舊 token refresh 會被當成重用而撤銷整台裝置（§9）——所以前端以 **Web Locks API**（`navigator.locks`，跨分頁互斥）序列化 refresh：拿到鎖之後才送出，瀏覽器帶的一定是上一個分頁換到的新 cookie。
+- 每次登入是一台新裝置（`platform = web`），在裝置列表可撤銷；撤銷後 refresh 失敗，頁面回到登入畫面。
+
+**上傳**：與桌面客戶端相同的兩階段 commit（§6.2），block 直傳物件儲存。
+
+- FastCDC 移植到 TypeScript（`web/src/transfer/fastcdc.ts`），在 Web Worker 中分塊並以 `crypto.subtle` 算 SHA-256，主執行緒不卡。64-bit gear hash 以兩個 uint32 計算（`h<<1 + gear[b]` 的進位手動處理）；預設參數下兩個 mask 都只落在高 32 位。
+- **儲存格式一致**：`internal/chunker/testdata/web_golden.json` 是 Go 端產生的 golden（以 splitmix64 產生的確定性輸入、多組參數下的切點與 block hash），Go 測試（`TestWebGolden`）與前端測試（vitest）都對它驗證；任何一邊的切法改變都會失敗。
+- 流程：`CommitFile`（目標路徑已有檔案時帶它的 `file_id` + `parent_rev`，成為新版本，舊版本留在歷史中）→ `NEED_BLOCKS` 時依 presigned PUT 上傳（重讀該段、驗 hash；`Content-Length` 由瀏覽器自動設定）→ 再 commit。`CONFLICT` 不重試、不覆蓋，顯示給使用者。上傳資料夾（`webkitdirectory` 或拖放）時先依序 `CreateFolder`（冪等）。
+- 物件儲存要允許 Web 來源的 CORS（PUT / GET、`x-amz-checksum-sha256` header）：MinIO 預設允許所有來源；GCS bucket 的 CORS 在 M6 以 Terraform 設定。
+
+**下載**：`GetBlockURLs(ns, file_id, rev, hashes)` → 逐塊 GET 並驗 hash → 組成 `Blob` 觸發下載。整個檔案會暫存在瀏覽器記憶體中，超過 2 GiB 的檔案提示改用桌面客戶端。只能下載目前版本（`ListRevisions` 不回傳 blocklist）；舊版本以「還原」取回。
+
+**路徑與 namespace**：網址 `/files/<root 中的路徑>`。前端以 `ListNamespaces` 的 `mount_path` 做最長前綴比對，把顯示路徑換算成 (namespace, namespace 內路徑)，與桌面客戶端相同（§8.4）。viewer 角色隱藏所有寫入操作（伺服器仍會拒絕）。刪除資料夾時帶列出該資料夾時的 cursor（先 `GetLatestCursor` 再 `ListFolder`），之後有沒看過的寫入就回 `CONFLICT`（§6.4）。
+
+**快取（TanStack Query）**：
+
+| query key | 來源 | 失效時機 |
+|-----------|------|----------|
+| `['account']` | `GetAccount` | 上傳 / 刪除 / 還原後 |
+| `['namespaces']` | `ListNamespaces` | 分享、取消分享、成員變更、掛載後 |
+| `['folder', ns, path]` | `GetLatestCursor` + `ListFolder` | 該 namespace 的寫入、notify 的 `changed` |
+| `['revisions', ns, fileId]` | `ListRevisions` | 還原後、`changed` |
+| `['trash', ns, path]` | `ListDeleted` | 刪除 / 還原後、`changed` |
+| `['members', ns]` | `ListMembers` | 成員變更後 |
+| `['devices']` | `ListDevices` | 撤銷後 |
+
+- 預設 `staleTime` 30 秒、視窗重新取得焦點時重新驗證；mutation 成功後只讓受影響的 key 失效（以 `['folder', ns]` 前綴讓整個 namespace 失效）。
+- **即時更新**：前端連 notify 的 WebSocket，訂閱自己的 root 與所有分享 namespace，收到 `changed` 就讓該 namespace 的 key 失效（通知只是提示，資料仍從 API 拿，§6.1）。瀏覽器不能自訂 WebSocket 的 header，所以 access token 改放在 subprotocol：`Sec-WebSocket-Protocol: dbx.v1, bearer.<access_token>`，伺服器選 `dbx.v1` 回應；notify 依 `DBX_WEB_ORIGINS` 檢查 `Origin`。close code `4001` → refresh 後重連，`4003` → 回登入頁。連不上時退回每 60 秒輪詢。
+
+**前端結構**（`web/src/`）：
+
+```
+styles/tokens.css       design tokens（見下）；globals.css 引入 tailwind 與 tokens
+components/ui/          shadcn/ui 元件（button、dialog、dropdown-menu、table…），只依賴 tokens
+components/             跨功能的組合元件：app-shell（sidebar + topbar）、page-header、empty-state、
+                        file-icon、quota-meter、confirm-dialog、theme-toggle
+features/<領域>/        auth、files、trash、sharing、devices、account、transfers：
+                        各自的頁面、元件與 mutation；不互相 import 內部元件
+api/                    client.ts（fetch、401 時 refresh 重試、NDJSON、錯誤型別）、session.ts（token 與 Web Locks）、
+                        types.ts（protojson 型別）、<service>.ts（每個 RPC 一個函式）
+queries/                query key 工廠與 queryOptions（每個 key 只在這裡定義）
+transfer/               fastcdc.ts、chunk.worker.ts、upload.ts、download.ts、transfer store
+lib/                    cn()、格式化（大小、時間）、路徑（與 internal/dbxpath 對應的 NFC / 父路徑 / 掛載點換算）
+routes.tsx              路由樹；需要登入的路由在 _app layout 下
+```
+
+**Design tokens**（`styles/tokens.css`，CSS 變數，Tailwind v4 以 `@theme inline` 對應成 utility）分三層，元件只用語意層：
+
+1. **原始層**：OKLCH 色階 `--palette-{neutral,brand,red,amber,green}-{50…950}`、字級、圓角、陰影、動畫時間。
+2. **語意層**（亮 / 暗兩組，`.dark` 切換）：`--background`、`--foreground`、`--card`、`--popover`、`--muted`、`--accent`、`--primary`、`--secondary`、`--destructive`、`--success`、`--warning`、`--border`、`--input`、`--ring`（shadcn/ui 的命名），以及 `--sidebar-*`。
+3. **元件層**：只有語意層表達不了的才加，如 `--file-icon-{folder,shared,doc,image,archive,code,media}`、`--dropzone-*`、`--row-height`。
+
+暗色模式依系統設定，可在頁面上切換（存在 localStorage）。
+
+**CSP**：api 對 SPA 回 `Content-Security-Policy`：`default-src 'self'`；`connect-src` 加上 notify 的 URL 與物件儲存的公開 endpoint（presigned URL 的 host）；`worker-src 'self' blob:`；`style-src 'self' 'unsafe-inline'`（Radix 的定位用 inline style）。`/assets/*`（檔名含 hash）快取一年，`index.html` 不快取；未知路徑回 `index.html` 給前端路由。
 
 ## 8. 分享與權限
 
@@ -866,7 +947,7 @@ M3 加入：`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除
 
 | 操作 | 誰可以 | 效果 |
 |------|--------|------|
-| `SetMember(ns, email, role)` | owner | 新增成員（`editor` / `viewer`）或改角色。新成員立即在自己 root 的 `/<name>` 掛載（已被佔用時用 `<name> (2)`、`(3)`…），不需對方接受（邀請 / 接受流程延到 M5b 與 Web 一起做） |
+| `SetMember(ns, email, role)` | owner | 新增成員（`editor` / `viewer`）或改角色。新成員立即在自己 root 的 `/<name>` 掛載（已被佔用時用 `<name> (2)`、`(3)`…），不需對方接受（邀請 / 接受流程延到 M5c） |
 | `RemoveMember(ns, email)` | owner 移除他人；任何成員移除自己（離開） | 刪除成員資格與其掛載點（被移除者 root 的 journal 寫 `delete`）。owner 不能離開 |
 | `Mount(ns, path)` | 沒有掛載點的成員 | 重新掛載（例如在本地刪掉掛載資料夾之後，見 §8.4） |
 | `ListNamespaces` | 任何用戶 | 自己所屬的 namespace：角色、名稱、owner、掛載點路徑 |
@@ -951,7 +1032,8 @@ root 引擎對掛載點的規則（其餘照 §7.8）：
 | 防止 hash 偽造 | 上傳後伺服器驗證內容 hash；未驗證的 block 不得被 commit 引用 |
 | 去重下的存取控制 | 下載 block 前檢查請求者有權存取的某個 revision 確實引用該 `(block_owner_id, hash)`（不能只憑 hash 下載） |
 | 靜態加密 | 物件儲存 SSE；PostgreSQL 磁碟加密 |
-| 本地 | refresh token 存 OS keychain（macOS Keychain / Windows Credential Manager / libsecret）。**M1–M4 暫存在客戶端設定目錄的 `credentials.json`（權限 0600）**，keychain 與 Device Authorization Grant 於 M5b 與 Web 一起做 |
+| 本地 | refresh token 存 OS keychain（macOS Keychain / Windows Credential Manager / libsecret）。**M1–M5b 暫存在客戶端設定目錄的 `credentials.json`（權限 0600）**，keychain 與 Device Authorization Grant 於 M5c 實作 |
+| Web | refresh token 放 `HttpOnly`、`SameSite=Strict` cookie，access token 只在記憶體；`/api/web/*` 另要求自訂 header 防 CSRF；SPA 帶 CSP（§7.9） |
 | 稽核 | 登入、裝置授權、分享、權限變更、大量刪除寫入稽核日誌 |
 | 濫用防護 | Gateway 依用戶與 IP 限流；上傳配額檢查 |
 
@@ -1212,7 +1294,7 @@ go run ./cmd/client --config-dir .dev/clientB sync ~/sync-test/B
 
 ### 12.4 Container image
 
-- Multi-stage `Dockerfile`：建置階段使用與 `go.mod` 相同版本的 `golang` image，`CGO_ENABLED=0`；執行階段使用 `gcr.io/distroless/static:nonroot`。
+- Multi-stage `Dockerfile`：先以 `node` image 建置 Web 前端（`web/dist`，M5b），再以與 `go.mod` 相同版本的 `golang` image 建置（`CGO_ENABLED=0`，embed `web/dist`）；執行階段使用 `gcr.io/distroless/static:nonroot`。
 - 一個 image 對應所有伺服器角色，以 git commit SHA 為 tag，不使用 `latest`。
 - 以非 root 執行，root filesystem 設為唯讀。
 - 客戶端不打包成 container，另以 GoReleaser 產出各平台執行檔。
@@ -1282,8 +1364,10 @@ flowchart LR
 | `DBX_DEFAULT_QUOTA_BYTES` | `1099511627776`（1 TiB） | 依方案 |
 | `DBX_SHUTDOWN_DRAIN` | `0s` | `5s`（SIGTERM 後先讓 `/readyz` 失敗、繼續服務，等負載平衡器摘除） |
 | `DBX_SHUTDOWN_TIMEOUT` | `25s` | `25s`（需小於 `terminationGracePeriodSeconds` 減掉 drain） |
+| `DBX_WEB_NOTIFY_URL` | `ws://localhost:8081` | `wss://notify.<domain>`（api 經 `/api/web/config` 告訴前端；也加進 CSP 的 `connect-src`；空白 = Web 不連 notify，改輪詢） |
+| `DBX_WEB_ORIGINS` | `localhost:8080,localhost:5173` | `www.<domain>`（notify 接受的瀏覽器 `Origin`，逗號分隔的 host 樣式；空白 = 不接受瀏覽器連線） |
 
-各角色需要的變數：api 需要 DB、Redis、物件儲存、JWT；**notify 需要 DB（檢查 namespace 權限、讀最新 seq）、Redis、JWT**；worker 需要 DB 與物件儲存；migrate 只需要 DB。
+各角色需要的變數：api 需要 DB、Redis、物件儲存、JWT（以及選用的 `DBX_WEB_NOTIFY_URL`）；notify 另讀 `DBX_WEB_ORIGINS`；**notify 需要 DB（檢查 namespace 權限、讀最新 seq）、Redis、JWT**；worker 需要 DB 與物件儲存；migrate 只需要 DB。
 
 `.env.example` 的 host 位址是給「服務在 host 上執行」用的（`localhost`）；`make up` 啟動的容器在 `deploy/compose.yaml` 中覆寫成容器內位址（`postgres`、`redis`、`minio`），但 `DBX_BLOB_PUBLIC_ENDPOINT` 仍是 `http://localhost:9000`。
 
@@ -1346,7 +1430,8 @@ dropboxlike/
 | **M3：衝突與版本** | 衝突情境完整覆蓋、版本歷史、回收站（§6.7）、大量刪除的確認流程（§7.8）；`.syncignore` 與選擇性同步（§7.5、§7.7） | e2e 測試覆蓋 §6.4 所有衝突情境，零資料遺失；被忽略或未選取的檔案不上傳、不被刪除 |
 | **M4：分享資料夾** | shared namespace、掛載（§8.1）、權限、多 namespace 同步與訂閱（§8.4）、viewer 唯讀規劃 | 3 個用戶在共享資料夾協作，權限正確 |
 | **M5a：營運** | 版本清理與 block GC worker、對帳（§10.3）、`journal_floor`（§5.3）、裝置管理與即時撤銷（§9.1）、取消分享（§8.1）、角色快取（§8.2）、Prometheus 指標與告警規則（§11.4）、admin CLI（§13.4） | worker 在 e2e 中清掉過期版本與 block 且不刪到任何仍被引用的內容；撤銷的裝置立即被拒；取消分享後 owner 不重傳、成員保留改過的檔案 |
-| **M5b：Web** | REST gateway（grpc-gateway）、Web 前端（React + Vite SPA，build 結果以 Go embed 由 api 提供，同一個 image）、邀請 / 接受流程、Device Authorization Grant、keychain；客戶端頻寬限速、傳輸佇列持久化（§7） | 可上線的 beta 版 |
+| **M5b：Web** | REST gateway（grpc-gateway）、Web session（HttpOnly cookie）、Web 前端（React + Vite + shadcn/ui + TanStack Query，build 結果以 Go embed 由 api 提供，同一個 image）、瀏覽器端 FastCDC 上傳、notify 的瀏覽器認證（§7.9） | 在瀏覽器完成瀏覽 / 上傳 / 下載 / 改名 / 刪除 / 版本還原 / 回收站 / 分享 / 裝置撤銷；上傳的 block 與桌面客戶端去重 |
+| **M5c：客戶端與邀請** | 邀請 / 接受流程、Device Authorization Grant、keychain；客戶端頻寬限速、傳輸佇列持久化（§7） | 可上線的 beta 版 |
 | **M6：上 GCP** | `gcs` BlobStore 實作、Terraform、Kustomize overlays、CI/CD、Cloud SQL / Memorystore 接線 | staging 環境在 GKE 上通過同一套 e2e 測試 |
 
 ### 13.3 測試策略
