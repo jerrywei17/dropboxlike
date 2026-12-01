@@ -33,7 +33,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"dropboxlike/internal/auth"
-	"dropboxlike/internal/blobstore/s3"
+	"dropboxlike/internal/blobstore/backend"
 	"dropboxlike/internal/config"
 	"dropboxlike/internal/database"
 	"dropboxlike/internal/logging"
@@ -162,16 +162,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if err := cfg.RequireBlob(); err != nil {
 			return err
 		}
-		if cfg.Blob.Backend != "s3" {
-			return fmt.Errorf("blob backend %q is not supported", cfg.Blob.Backend)
-		}
-		blobs, err := s3.New(s3.Config{
-			Endpoint: cfg.Blob.Endpoint, PublicEndpoint: cfg.Blob.PublicEndpoint, Region: cfg.Blob.Region,
-			Bucket: cfg.Blob.Bucket, AccessKey: cfg.Blob.AccessKey, SecretKey: cfg.Blob.SecretKey,
-		})
+		blobs, closeBlobs, err := backend.Open(ctx, cfg.Blob)
 		if err != nil {
 			return err
 		}
+		defer closeBlobs()
 		w := &worker.Worker{DB: db, Blobs: blobs, Log: log}
 		start := time.Now()
 		stats, err := w.Run(ctx, args[1])

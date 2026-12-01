@@ -60,7 +60,7 @@ internal/watcher            fsnotify（遞迴加 watch、debounce）；只負責
 internal/localdb            客戶端 SQLite（remote / synced / local_index / excluded / mounts / meta）
 internal/webapi             api 角色的 Web 部分：REST gateway（/api/dbx.v1.<Service>/<Method>）、/api/web/* session、SPA 與 CSP
 internal/{config,logging,lifecycle,database}  共用基礎（已建立）
-internal/blobstore          BlobStore 介面 + s3/（已建立）、gcs/（M6）
+internal/blobstore          BlobStore 介面 + s3/（MinIO）、gcs/（伺服器簽 header 形式的 V4 PUT，見 design.md §12.2）；backend/ 依 DBX_BLOB_BACKEND 開啟
 internal/notify             Redis 發布、notify 角色的 WebSocket hub；notify/wire 是客戶端共用的訊息格式
 internal/worker             versions（版本與回收站清理）、gc（block GC）、reconcile（物件對帳）；advisory lock 防重複
 internal/metrics            Prometheus 指標定義；每個角色的 HTTP port 提供 /metrics
@@ -121,7 +121,7 @@ bin/client --config-dir .dev/clientA upload ~/data /proj     # M1 一次性指�
 
 worker：`server worker versions|gc|reconcile|all`（常駐迴圈，預設每天 / 每週）；`--once` 或 `admin job gc` 立即跑一次。
 
-整合測試以環境變數開關：`DBX_TEST_S3=1`（MinIO）、`DBX_TEST_DATABASE_URL`（會刪光該資料庫的表，只能指向測試用資料庫）。需要資料庫的新測試用 `pgtest.New(t)`，它會在同一個 server 上建立獨立的資料庫，避免和 migration 測試互刪表。`test/e2e` 兩個變數都要；通知相關測試（`TestNotifyService`、`TestDaemonConvergence`、`TestDeviceRevocation`）與 `internal/access` 的角色快取測試另需 `DBX_REDIS_URL`（`make test-integration` 會從 `.env` 帶入）。e2e 的物件一律放在 `e2e/<uuid>/` 前綴下（`blobstore.Prefixed`），不會碰到開發環境 bucket 裡的 `blocks/`；新的 e2e 測試要用 `env.blobs`，不要自己 `s3.New`。worker 相關測試用 `env.worker(ahead)` 把時鐘往前撥，不必等 30 天。
+整合測試以環境變數開關：`DBX_TEST_S3=1`（MinIO）、`DBX_TEST_GCS_BUCKET` + `DBX_TEST_GCS_SIGNER`（真實 GCS bucket，需要 ADC，`gcloud auth application-default login`；dev project 為 `dbx-dev-0v3cy4`，測試 bucket 物件 1 天後自動刪除）、`DBX_TEST_DATABASE_URL`（會刪光該資料庫的表，只能指向測試用資料庫）。需要資料庫的新測試用 `pgtest.New(t)`，它會在同一個 server 上建立獨立的資料庫，避免和 migration 測試互刪表。`test/e2e` 兩個變數都要；通知相關測試（`TestNotifyService`、`TestDaemonConvergence`、`TestDeviceRevocation`）與 `internal/access` 的角色快取測試另需 `DBX_REDIS_URL`（`make test-integration` 會從 `.env` 帶入）。e2e 的物件一律放在 `e2e/<uuid>/` 前綴下（`blobstore.Prefixed`），不會碰到開發環境 bucket 裡的 `blocks/`；新的 e2e 測試要用 `env.blobs`，不要自己 `s3.New`。worker 相關測試用 `env.worker(ahead)` 把時鐘往前撥，不必等 30 天。
 
 同步引擎的測試：`internal/syncengine` 的 `TestPlan` 是三方比對的表格測試（新規則先加一列；忽略 / 排除規則在 `TestPlanIgnoreAndExclude`，掛載點與 viewer 唯讀規則在 `TestPlanMountsAndReadOnly`）；`test/e2e` 的 `TestSharingServer`（分享語意與權限）與 `TestSharedFolderSync`（三個用戶協作，M4 完成標準）；`test/e2e` 的 `TestConflictScenarios` 逐一跑 §6.4 的衝突情境並檢查零遺失（新情境加一列）；`test/e2e` 的 `TestWorkerCleanup`（版本清理、GC、漂移修復、對帳、GC 中途當掉的情境）、`TestUnshare`（M5a：取消分享後 owner 裝置不重傳）、`TestDeviceRevocation`；`test/e2e` 的 `TestWebGateway`（gateway、cookie session、瀏覽器式上傳下載）與 `TestWebNotifySubprotocol`；`test/e2e` 的 `TestInvites`（邀請不給存取權、接受才掛載）與 `TestDeviceAuth`（M5c）；e2e 要讓別人成為成員用 `addMember`（邀請 + 接受），不要只呼叫 `setMember`；`test/e2e` 的 `TestSyncProperty` 是隨機多裝置操作的性質測試，`DBX_PROPERTY_SEEDS=200` 跑更多種子、`DBX_PROPERTY_SEED=k` 重跑失敗的種子（失敗時會印出操作序列與三棵樹）。
 
@@ -161,7 +161,7 @@ worker：`server worker versions|gc|reconcile|all`（常駐迴圈，預設每天
 - **去重範圍：每用戶**。`blocks` 主鍵為 `(user_id, hash)`，`file_revisions.block_owner_id` 指出 blocklist 屬於哪個用戶；查詢缺少的 block、下載權限檢查都要帶 user_id，不可只憑 hash（見 design.md §4.2）。
 - **不做智慧同步 / 隨選下載**（placeholder 檔案）。
 - **Delta 粒度維持 block 層級**（FastCDC 平均 4 MB），不做 rsync 式 delta。
-- **Block 存原始內容，暫不壓縮**（M1 決定，design.md §4.3）：presigned PUT 綁 `x-amz-checksum-sha256 = block hash`，物件存在即代表內容已驗證，伺服器不需重算。要加壓縮得先設計驗證流程。
+- **Block 存原始內容，暫不壓縮**（M1 決定，design.md §4.3）：presigned PUT 綁 block hash（s3：`x-amz-checksum-sha256`；gcs：伺服器簽好的 header 形式 V4 請求帶 `x-goog-content-sha256`，只能單次 PUT、不可用 resumable，design.md §12.2），物件存在即代表內容已驗證，伺服器不需重算。要加壓縮得先設計驗證流程。
 - **M1 auth**：帳密（argon2id）+ 15 分鐘 JWT + 輪換式 refresh token（重用已輪換的 token 會撤銷該裝置）。M5c：token 存 OS keychain（`zalando/go-keyring`，沒有 keychain 時退回 `credentials.json` 0600；`credentials.json` 的 `token_store` 記錄在哪，不混用），桌面登入預設走 Device Authorization Grant（design.md §9.2、§9.3）。
 - **分享資料夾（M4）**：掛載點是成員 root namespace 中的 `files` 列（`mount_ns_id`），取代 `namespace_members.mount_path`；分享時項目連同 revision 搬到新 namespace、`file_id` 不變，客戶端因此可把 Synced tree 直接交接、不重傳。M5c 起新成員要接受邀請才成為成員並掛載：邀請存在 `namespace_invites`，**不是**成員資格，角色檢查只看 `namespace_members`（改權限檢查時不可讓邀請拿到存取權）。不支援巢狀分享。
 - **M5a 營運**：版本「被取代超過 30 天」才刪（不是建立超過 30 天）；回收站 30 天後連同 revision 永久刪除。GC 刪物件時一定持有該 `blocks` 列的鎖；GC 可能正在處理的列（at-risk）在 commit 時重新 `Stat`（design.md §10.3）——改 GC 或 commit 路徑時不可破壞這兩點。worker 在 GKE 用 Deployment（常駐迴圈）而非 CronJob，才抓得到指標。取消分享是「刪除分享資料夾」的唯一方式（內容回到 owner，再由 owner 照一般方式刪除進回收站）。

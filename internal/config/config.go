@@ -66,6 +66,10 @@ type Blob struct {
 
 	AccessKey string
 	SecretKey string
+
+	// Signer is the service account (gcs only) that signs presigned requests
+	// through IAM signBlob; see design.md §12.2.
+	Signer string
 }
 
 // Load reads the configuration from the process environment.
@@ -118,6 +122,7 @@ func LoadFrom(lookup func(string) (string, bool)) (*Config, error) {
 			PublicEndpoint: get("DBX_BLOB_PUBLIC_ENDPOINT", ""),
 			AccessKey:      get("DBX_BLOB_ACCESS_KEY", ""),
 			SecretKey:      get("DBX_BLOB_SECRET_KEY", ""),
+			Signer:         get("DBX_BLOB_SIGNER", ""),
 		},
 		JWTSigningKey:     get("DBX_JWT_SIGNING_KEY", ""),
 		HTTPAddr:          get("DBX_HTTP_ADDR", ":8080"),
@@ -192,7 +197,9 @@ func (c *Config) RequireBlob() error {
 			missing = append(missing, "DBX_BLOB_SECRET_KEY")
 		}
 	case "gcs":
-		return errors.New("DBX_BLOB_BACKEND=gcs is not implemented yet (milestone M6)")
+		if c.Blob.Signer == "" {
+			missing = append(missing, "DBX_BLOB_SIGNER")
+		}
 	default:
 		return fmt.Errorf("DBX_BLOB_BACKEND: want s3 or gcs, got %q", c.Blob.Backend)
 	}

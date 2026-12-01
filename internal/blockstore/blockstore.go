@@ -32,11 +32,17 @@ import (
 )
 
 const (
-	// URLTTL is the lifetime of presigned URLs (design.md §6.2).
+	// URLTTL is the lifetime of presigned URLs (design.md §6.2). GCS
+	// accepts header-signed PUTs only within 15 minutes of signing
+	// (gcs.MaxPutTTL), so this cannot grow.
 	URLTTL = 15 * time.Minute
 	// MaxURLsPerCall bounds NEED_BLOCKS and GetBlockURLs responses.
 	MaxURLsPerCall = 1000
 	statParallel   = 32
+	// signParallel bounds concurrent signing: on GCS every signature is an
+	// IAM signBlob call, so signing a full batch one by one would take tens
+	// of seconds.
+	signParallel = 32
 )
 
 // Key is the object key of a user's block: blocks/{user_id}/{hash[0:2]}/{hash}.
@@ -248,12 +254,20 @@ func (s *Service) PresignUploads(ctx context.Context, userID int64, refs []Ref) 
 		refs = refs[:MaxURLsPerCall]
 	}
 	out := make([]*dbxv1.BlockTransfer, len(refs))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(signParallel)
 	for i, r := range refs {
-		req, err := s.Blobs.PresignPut(ctx, Key(userID, r.Hash), r.Size, r.Hash, URLTTL)
-		if err != nil {
-			return nil, err
-		}
-		out[i] = transfer(r.Hash, req)
+		g.Go(func() error {
+			req, err := s.Blobs.PresignPut(gctx, Key(userID, r.Hash), r.Size, r.Hash, URLTTL)
+			if err != nil {
+				return err
+			}
+			out[i] = transfer(r.Hash, req)
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -302,16 +316,26 @@ func (s *Service) GetBlockURLs(ctx context.Context, req *dbxv1.GetBlockURLsReque
 		inRev[string(h)] = true
 	}
 
-	out := make([]*dbxv1.BlockTransfer, 0, len(req.GetHashes()))
 	for _, h := range req.GetHashes() {
 		if !inRev[string(h)] {
 			return nil, status.Error(codes.PermissionDenied, "block is not part of this revision")
 		}
-		pr, err := s.Blobs.PresignGet(ctx, Key(owner, h), URLTTL)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, transfer(bytes.Clone(h), pr))
+	}
+	out := make([]*dbxv1.BlockTransfer, len(req.GetHashes()))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(signParallel)
+	for i, h := range req.GetHashes() {
+		g.Go(func() error {
+			pr, err := s.Blobs.PresignGet(gctx, Key(owner, h), URLTTL)
+			if err != nil {
+				return err
+			}
+			out[i] = transfer(bytes.Clone(h), pr)
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
 	return &dbxv1.GetBlockURLsResponse{Blocks: out}, nil
 }

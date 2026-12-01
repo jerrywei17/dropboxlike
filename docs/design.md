@@ -195,7 +195,7 @@ flowchart LR
 - **每用戶去重**：去重範圍限定在同一用戶（block 的擁有者 = 上傳者）。同一用戶的相同內容只存一份；不同用戶即使內容相同也各存一份。`blocks` 以 `(user_id, hash)` 為主鍵，`refcount` 記錄被多少 revision 引用。
 - 每個 revision 記錄 `block_owner_id`（提交該版本的用戶），其 blocklist 中的 hash 一律解讀為該用戶的 block。分享資料夾中，成員 B 修改檔案時只能沿用 B 自己已有的 block，缺少的由 B 上傳；其他成員下載時依 `block_owner_id` 取得 block。`RestoreRevision` 沿用被還原版本的 `block_owner_id`。
 - 上傳前客戶端呼叫 `CommitFile`，伺服器回傳缺少的 block，客戶端只上傳那些。
-- **內容必須符合 hash**（防止客戶端謊報 hash 污染分享資料夾中其他成員看到的檔案）：presigned PUT 把 `x-amz-checksum-sha256 = block hash` 與 `Content-Length` 納入簽章，物件儲存會拒絕內容不符的上傳，因此物件存在即代表內容已驗證，伺服器不需再下載重算。這個做法要求物件內容就是 block 原文（見 §4.3）。
+- **內容必須符合 hash**（防止客戶端謊報 hash 污染分享資料夾中其他成員看到的檔案）：presigned PUT 把 block hash 與 `Content-Length` 納入簽章（s3 用 `x-amz-checksum-sha256`；gcs 用 header 形式的 V4 簽章與 `x-goog-content-sha256`，見 §12.2），物件儲存會拒絕內容不符的上傳，因此物件存在即代表內容已驗證，伺服器不需再下載重算。這個做法要求物件內容就是 block 原文（見 §4.3）。
 - 伺服器不靠客戶端「回報上傳完成」：第二次 `CommitFile` 時，對 `blocks` 表中還沒有的 hash 以 `Stat` 確認物件存在且大小正確，再補一列 `pending`。
 
 > 為什麼不用全域去重：全域去重存在隱私側通道（可透過「是否需要上傳」推測某內容是否已存在於系統中）。每用戶去重讓「需要上傳哪些 block」只反映用戶自己的資料，代價是儲存成本約 +20%。見 [§14](#14-風險與待決問題) R2。
@@ -444,7 +444,7 @@ sequenceDiagram
 ```
 
 - **兩階段 commit 是冪等的**：第二次 commit 參數與第一次完全相同；若 block 仍缺，伺服器會再次回傳 `NEED_BLOCKS`。
-- presigned URL 綁定該 block 的 hash 與 Content-Length，有效期 15 分鐘。一次最多回 1,000 個上傳 URL；客戶端傳完後再 commit，伺服器回下一批，直到不缺為止（URL 過期也是重新 commit 取得新的）。
+- presigned 請求（URL 加上必須原樣送出的 header，§12.2）綁定該 block 的 hash 與 Content-Length，有效期 15 分鐘。一次最多回 1,000 個上傳 URL；客戶端傳完後再 commit，伺服器回下一批，直到不缺為止（URL 過期也是重新 commit 取得新的）。
 - 每個 block 必須帶大小（簽 Content-Length 用），伺服器檢查 1 B ≤ size ≤ 16 MB 且總和等於檔案大小。空檔案的 blocklist 為空。
 - `content_hash` = SHA-256(依序串接的 block hash)。
 - 大檔案的 block 可分批 commit：客戶端先上傳所有 block，最後一次 commit；中途斷線，已上傳的 block 仍在（狀態 `pending`），續傳時伺服器只回剩下缺的。
@@ -918,7 +918,7 @@ M3 加入：`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除
 - FastCDC 移植到 TypeScript（`web/src/transfer/fastcdc.ts`），在 Web Worker 中分塊並以 `crypto.subtle` 算 SHA-256，主執行緒不卡。64-bit gear hash 以兩個 uint32 計算（`h<<1 + gear[b]` 的進位手動處理）；預設參數下兩個 mask 都只落在高 32 位。
 - **儲存格式一致**：`internal/chunker/testdata/web_golden.json` 是 Go 端產生的 golden（以 splitmix64 產生的確定性輸入、多組參數下的切點與 block hash），Go 測試（`TestWebGolden`）與前端測試（vitest）都對它驗證；任何一邊的切法改變都會失敗。
 - 流程：`CommitFile`（目標路徑已有檔案時帶它的 `file_id` + `parent_rev`，成為新版本，舊版本留在歷史中）→ `NEED_BLOCKS` 時依 presigned PUT 上傳（重讀該段、驗 hash；`Content-Length` 由瀏覽器自動設定）→ 再 commit。`CONFLICT` 不重試、不覆蓋，顯示給使用者。上傳資料夾（`webkitdirectory` 或拖放）時先依序 `CreateFolder`（冪等）。
-- 物件儲存要允許 Web 來源的 CORS（PUT / GET、`x-amz-checksum-sha256` header）：MinIO 預設允許所有來源；GCS bucket 的 CORS 在 M6 以 Terraform 設定。
+- 物件儲存要允許 Web 來源的 CORS（PUT / GET）：MinIO 預設允許所有來源（`x-amz-checksum-sha256` header）；GCS bucket 的 CORS 在 M6 以 Terraform 設定，PUT 帶 `Authorization`、`x-goog-date`、`x-goog-content-sha256`，必然觸發 preflight，這些 header 都要列入 CORS 設定。
 
 **下載**：`GetBlockURLs(ns, file_id, rev, hashes)` → 逐塊 GET 並驗 hash → 組成 `Blob` 觸發下載。整個檔案會暫存在瀏覽器記憶體中，超過 2 GiB 的檔案提示改用桌面客戶端。只能下載目前版本（`ListRevisions` 不回傳 blocklist）；舊版本以「還原」取回。
 
@@ -1312,11 +1312,17 @@ Tracing（OTLP）尚未接上，留到 M6 與 Cloud Trace 一起做。
    }
    ```
 
-   `PresignedRequest` 包含 method、URL 與**必須原樣送出的 header**：PUT 把 `Content-Length` 與 `x-amz-checksum-sha256` 納入簽章，物件儲存會拒絕大小或內容不符的上傳，所以 Block Service 回給客戶端的上傳資訊必須連同這些 header 一起傳回。介面定義在 `internal/blobstore`。
+   `PresignedRequest` 包含 method、URL 與**必須原樣送出的 header**：PUT 把 `Content-Length` 與 block hash 納入簽章，物件儲存會拒絕大小或內容不符的上傳，所以 Block Service 回給客戶端的上傳資訊必須連同這些 header 一起傳回。介面定義在 `internal/blobstore`。
 
-   實作兩個：`s3`（minio-go，本地 MinIO 用）與 `gcs`（`cloud.google.com/go/storage`，V4 signed URL），以 `DBX_BLOB_BACKEND` 切換。
+   實作兩個，以 `DBX_BLOB_BACKEND` 切換：
+   - `s3`（minio-go，本地 MinIO 用）：query string 形式的 presigned URL，簽入 `x-amz-checksum-sha256`（base64）。
+   - `gcs`（`cloud.google.com/go/storage` 做 `Stat` / `Delete` / `List`）：**PUT 不用 query string 形式的 signed URL**，因為那種形式的 payload 是 `UNSIGNED-PAYLOAD`，GCS 只能驗 MD5 / CRC32C、驗不了 SHA-256。改由伺服器簽好 header 形式的 V4 請求（`GOOG4-RSA-SHA256`）：canonical request 的 payload hash 與簽入的 `x-goog-content-sha256` 都是 block hash（小寫 hex），回給客戶端的 header 是 `Authorization`、`x-goog-date`、`x-goog-content-sha256`、`Content-Length`。GCS 收到時以 body 的 SHA-256 驗證簽章，內容不符就拒絕，「物件存在 = 內容已驗證」的不變量不變（§4.2）。header 形式的有效期由 `x-goog-date` 起算的時間窗口決定，不能任意指定；`URLTTL` 不可超過它。GET 維持 query string 形式的 signed URL（客戶端本來就驗 hash）。
+   - **只能用單次 PUT**：GCS 的 resumable upload 會忽略 `x-goog-content-sha256`，改用它就會悄悄失去內容驗證。block 最大 16 MB，不需要 resumable。
+   - gcs 的整合測試（`DBX_TEST_GCS_BUCKET` / `DBX_TEST_GCS_SIGNER`；fake-gcs-server 不驗簽章，不能代替）對真實 bucket 驗證：內容、長度不符或拿掉 `x-goog-content-sha256` 時 GCS 回 403（內容不符為 `SignatureDoesNotMatch`，代表 GCS 以 body 的 SHA-256 重算簽章）且物件不存在；`signBlob` 產生的 RSA 簽章可用於 Authorization header；簽好 14 分鐘的請求可用、20 分鐘的被拒（`gcs.MaxPutTTL` = 15 分鐘）。
+   - 每個簽章都是一次 `signBlob` 呼叫，Block Service 以最多 32 個並行簽 `NEED_BLOCKS` 與 `GetBlockURLs` 的整批請求。
+
    不採用 GCS 的 S3 相容模式，因為它需要 HMAC 金鑰，與 Workload Identity 無金鑰的做法衝突。
-   **注意**：在 Workload Identity 下簽 GCS URL 要透過 IAM `signBlob`，服務帳號需要對自己有 `roles/iam.serviceAccountTokenCreator`。
+   **注意**：在 Workload Identity 下簽 GCS 請求要透過 IAM `signBlob`（每個 block 一次呼叫），服務帳號需要對自己有 `roles/iam.serviceAccountTokenCreator`；`NEED_BLOCKS` 一次最多 1,000 個上傳請求，簽章時要限制並行數並留意 IAM Credentials API 的配額。
 3. **presigned URL 的 host 要讓客戶端連得到**：本地服務在容器內用 `minio:9000` 存取 MinIO，但簽給 host 上客戶端的 URL 必須是 `localhost:9000`（簽章包含 host，簽完不能改）。因此 s3 實作分成「內部 endpoint」與「公開 endpoint」兩個設定，用公開 endpoint 建立的 client 簽 URL。
 4. **單一 binary、多角色**：`server api`、`server notify`、`server worker versions|gc|reconcile|all [--once]`、`server migrate up`。所有環境用同一個 image。
 5. **健康檢查與優雅關閉**：
@@ -1456,6 +1462,7 @@ flowchart LR
 | `DBX_BLOB_PUBLIC_ENDPOINT` | `http://localhost:9000` | （不需要） |
 | `DBX_BLOB_REGION` | `us-east-1` | （不需要） |
 | `DBX_BLOB_ACCESS_KEY` / `DBX_BLOB_SECRET_KEY` | `.env`（同時作為 MinIO root 帳密） | （不需要，使用 Workload Identity） |
+| `DBX_BLOB_SIGNER` | （不需要） | 簽章用的服務帳號 email（通常就是 pod 的 Workload Identity 帳號，對自己有 `serviceAccountTokenCreator`；§12.2） |
 | `DBX_JWT_SIGNING_KEY` | `.env` | Secret Manager |
 | `DBX_OTEL_ENDPOINT` | `otel-collector:4317`（obs profile） | 叢集內 OTel Collector |
 | `DBX_LOG_FORMAT` | `text` | `json`（預設） |

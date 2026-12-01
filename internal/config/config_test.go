@@ -109,6 +109,15 @@ func TestRequireBlob(t *testing.T) {
 	if err := c.RequireBlob(); err != nil {
 		t.Errorf("RequireBlob: %v", err)
 	}
+
+	c, _ = LoadFrom(env(map[string]string{"DBX_BLOB_BACKEND": "gcs", "DBX_BLOB_BUCKET": "b"}))
+	if err := c.RequireBlob(); err == nil || !strings.Contains(err.Error(), "DBX_BLOB_SIGNER") {
+		t.Errorf("gcs without signer: %v", err)
+	}
+	c, _ = LoadFrom(env(map[string]string{"DBX_BLOB_BACKEND": "gcs", "DBX_BLOB_BUCKET": "b", "DBX_BLOB_SIGNER": "s@p.iam.gserviceaccount.com"}))
+	if err := c.RequireBlob(); err != nil {
+		t.Errorf("gcs RequireBlob: %v", err)
+	}
 }
 
 func TestRequireJWT(t *testing.T) {

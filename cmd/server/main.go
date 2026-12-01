@@ -25,8 +25,7 @@ import (
 
 	"dropboxlike/internal/access"
 	"dropboxlike/internal/auth"
-	"dropboxlike/internal/blobstore"
-	"dropboxlike/internal/blobstore/s3"
+	"dropboxlike/internal/blobstore/backend"
 	"dropboxlike/internal/config"
 	"dropboxlike/internal/database"
 	"dropboxlike/internal/lifecycle"
@@ -142,10 +141,11 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg *config.Config) error {
 		return err
 	}
 	defer rdb.Close()
-	blobs, err := openBlobStore(cfg)
+	blobs, closeBlobs, err := backend.Open(ctx, cfg.Blob)
 	if err != nil {
 		return err
 	}
+	defer closeBlobs()
 
 	health := lifecycle.NewHealth(2 * time.Second)
 	health.AddCheck("postgres", pool.Ping)
@@ -256,10 +256,11 @@ func runWorker(ctx context.Context, log *slog.Logger, cfg *config.Config, job st
 		return err
 	}
 	defer pool.Close()
-	blobs, err := openBlobStore(cfg)
+	blobs, closeBlobs, err := backend.Open(ctx, cfg.Blob)
 	if err != nil {
 		return err
 	}
+	defer closeBlobs()
 	w := &worker.Worker{DB: pool, Blobs: blobs, Log: log}
 
 	if once {
@@ -330,20 +331,4 @@ func blobOrigin(cfg *config.Config) string {
 		return "https://storage.googleapis.com"
 	}
 	return cfg.Blob.PublicEndpoint
-}
-
-func openBlobStore(cfg *config.Config) (blobstore.BlobStore, error) {
-	switch cfg.Blob.Backend {
-	case "s3":
-		return s3.New(s3.Config{
-			Endpoint:       cfg.Blob.Endpoint,
-			PublicEndpoint: cfg.Blob.PublicEndpoint,
-			Region:         cfg.Blob.Region,
-			Bucket:         cfg.Blob.Bucket,
-			AccessKey:      cfg.Blob.AccessKey,
-			SecretKey:      cfg.Blob.SecretKey,
-		})
-	default:
-		return nil, fmt.Errorf("blob backend %q is not supported", cfg.Blob.Backend)
-	}
 }
