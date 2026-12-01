@@ -1,0 +1,17 @@
+# MinIO for local (kind) only; demo and production use GCS. Clients reach it
+# through `kubectl port-forward svc/minio 9000`, so presigned URLs are signed
+# for http://localhost:9000 (design.md §12.2 rule 3). The root credentials are
+# DBX_BLOB_ACCESS_KEY / DBX_BLOB_SECRET_KEY in dbx-secrets.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - minio.yaml
+configMapGenerator:
+  - name: dbx-config
+    behavior: merge
+    literals:
+      - DBX_BLOB_BACKEND=s3
+      - DBX_BLOB_BUCKET=dbx-blocks
+      - DBX_BLOB_REGION=us-east-1
+      - DBX_BLOB_ENDPOINT=http://minio:9000
+      - DBX_BLOB_PUBLIC_ENDPOINT=http://localhost:9000

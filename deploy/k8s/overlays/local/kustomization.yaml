@@ -1,0 +1,37 @@
+# kind cluster on the developer's machine (design.md §12.8): the same base as
+# demo, with PostgreSQL, Redis and MinIO in the cluster. Used to check the
+# manifests before they reach GKE; `make kind-up` deploys it, `make
+# k8s-forward` makes it reachable on the same localhost ports as compose.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: dbx
+
+resources:
+  - namespace.yaml
+  - ../../base
+
+components:
+  - ../../components/postgres
+  - ../../components/redis
+  - ../../components/minio
+
+configMapGenerator:
+  - name: dbx-config
+    behavior: merge
+    literals:
+      - DBX_SHUTDOWN_DRAIN=0s
+      - DBX_WEB_URL=http://localhost:8080
+      - DBX_WEB_NOTIFY_URL=ws://localhost:8081
+      - DBX_WEB_ORIGINS=localhost:8080
+
+# Development-only values, the same as .env.example.
+secretGenerator:
+  - name: dbx-secrets
+    literals:
+      - DBX_DATABASE_URL=postgres://dbx:dbx@postgres:5432/dbx
+      - DBX_JWT_SIGNING_KEY=local-dev-only-change-me
+      - DBX_BLOB_ACCESS_KEY=dbx-local
+      - DBX_BLOB_SECRET_KEY=dbx-local-secret-change-me
+  - name: dbx-postgres
+    literals:
+      - POSTGRES_PASSWORD=dbx

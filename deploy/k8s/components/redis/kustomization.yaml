@@ -1,0 +1,12 @@
+# In-cluster Redis for local (kind) and demo. Nothing in it needs to survive a
+# restart (notifications are hints, caches refill: design.md §3, §10.2), so
+# it keeps no data on disk.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - redis.yaml
+configMapGenerator:
+  - name: dbx-config
+    behavior: merge
+    literals:
+      - DBX_REDIS_URL=redis://redis:6379

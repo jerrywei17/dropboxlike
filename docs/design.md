@@ -1408,6 +1408,8 @@ go run ./cmd/client --config-dir .dev/clientB sync ~/sync-test/B
 
 ### 12.5 GKE 部署架構
 
+本節是 staging / prod 的目標架構，延後到 M7 實作；M6 只做 demo（§12.7、§12.8）。
+
 ```mermaid
 flowchart LR
     C[桌面客戶端 / 瀏覽器] -->|HTTPS / gRPC / WSS| LB[Cloud Load Balancing<br/>GKE Gateway + Cloud Armor]
@@ -1489,7 +1491,7 @@ flowchart LR
 |------|--------------------------|------|
 | GCP project | 各環境獨立 | 獨立的 demo project（與 dev 的測試 bucket 分開） |
 | 叢集 | Autopilot、regional | **GKE Standard、zonal**（每個帳單帳戶第一個叢集的管理費由免費額度抵掉）；一個 node pool，1～2 台 `e2-medium` **Spot**，開機磁碟 30 GB `pd-standard` |
-| PostgreSQL | Cloud SQL regional HA + Auth Proxy | **叢集內 `postgres:16` StatefulSet**，10 GB PD（與 `overlays/local` 共用同一份 manifest）；`DBX_DATABASE_URL` 指向 `postgres:5432`，密碼放 Secret Manager |
+| PostgreSQL | Cloud SQL regional HA + Auth Proxy | **叢集內 `postgres:16` StatefulSet**，10 GB PD（與 `overlays/local` 共用同一份 manifest）；`DBX_DATABASE_URL` 指向 `postgres:5432`，密碼放 Secret Manager（由部署腳本讀出、寫成 k8s Secret，見 §12.8） |
 | PostgreSQL 備份 | Cloud SQL 自動備份 + PITR | CronJob 每日 `pg_dump` 上傳到 GCS（Workload Identity），保留 7 天 |
 | Redis | Memorystore Standard | **叢集內 `redis:7`**，不持久化（Redis 本來就可丟失，§3、§10.2） |
 | 物件儲存 | GCS | GCS（同樣用 `gcs` backend，單一 region bucket） |
@@ -1502,7 +1504,7 @@ flowchart LR
 **入口**：Web 前端必須在安全環境（HTTPS 或 `localhost`）執行——`crypto.subtle`（block hash）與 `navigator.locks`（refresh 序列化，§7.9）在一般 HTTP 頁面不存在；桌面客戶端走明文 h2c 雖然能連，但 token 會明文經過網路。所以不建負載平衡器時，入口只用以下兩種之一：
 
 1. **`kubectl port-forward`（預設）**：只給操作者自己展示。轉發 api 的 `8080`（Web / REST）、`8443`（gRPC）與 notify 的 `8081`；`localhost` 本身就是安全環境。設定值與本地相同：`DBX_WEB_URL=http://localhost:8080`、`DBX_WEB_NOTIFY_URL=ws://localhost:8081`、`DBX_WEB_ORIGINS=localhost:8080`。
-2. **Cloudflare Tunnel（選用，要給別人連時）**：叢集內一個 `cloudflared` Deployment 主動往外連，不需要公開 IP 與憑證管理；需要一個放在 Cloudflare 的網域。`www.` / `api.` / `notify.<demo-domain>` 分別對應 api 的 HTTP、api 的 gRPC 與 notify。Cloudflare 會帶 `X-Forwarded-Proto: https`，Web session cookie 因此設 `Secure`。WebSocket 的閒置上限 100 秒，客戶端每 30 秒 ping 不受影響。**gRPC 經 tunnel（origin 為 h2c）尚未驗證**，採用前先用 `bin/client` 實測。
+2. **Cloudflare Tunnel（選用，要給別人連時；M6 不做）**：叢集內一個 `cloudflared` Deployment 主動往外連，不需要公開 IP 與憑證管理；需要一個放在 Cloudflare 的網域。`www.` / `api.` / `notify.<demo-domain>` 分別對應 api 的 HTTP、api 的 gRPC 與 notify。Cloudflare 會帶 `X-Forwarded-Proto: https`，Web session cookie 因此設 `Secure`。WebSocket 的閒置上限 100 秒，客戶端每 30 秒 ping 不受影響。**gRPC 經 tunnel（origin 為 h2c）尚未驗證**，採用前先用 `bin/client` 實測。
 
 兩種方式都不經過入口傳 block：presigned URL 直連 GCS。GCS bucket 的 CORS（§7.9）要加入 demo 的 Web 來源（`http://localhost:8080` 或 `https://www.<demo-domain>`）。
 
@@ -1545,6 +1547,40 @@ flowchart LR
 對照：照 §12.5 的規格開一套環境，us-central1 約 $240 / 月、asia-east1 約 $260 / 月。其中 Cloud SQL HA 1 vCPU / 3.75 GB 約 $102（兩區同價），Memorystore Standard 1 GB 約 $47（台灣 $59），Autopilot Pod 約 $58（台灣 $67），全球 LB 轉發規則 $18，Cloud Armor 約 $8。
 
 **升級到 staging / prod**：換 overlay 與 Terraform 變數（啟用 Cloud SQL、Memorystore、Gateway、Cloud Armor），改 `DBX_DATABASE_URL`、`DBX_REDIS_URL`、`DBX_WEB_*`；demo 的資料庫可以用 `pg_dump` 匯入 Cloud SQL，GCS 物件沿用（或跨 bucket 複製）。若不想自己維護 PostgreSQL 備份，折衷方案是 Cloud SQL Enterprise 版的 `db-f1-micro`（非 HA，$0.0105 / 小時約 $7.7 / 月加磁碟 $0.17 / GB，不用時可停機只收磁碟費）——注意新建執行個體的預設版本是 Enterprise Plus，不支援共用核心；`max_connections` 約 25，各角色的 pgx 連線池加總要低於它。
+
+### 12.8 Kubernetes manifests 與部署流程（M6）
+
+M6 只做 demo（§12.7）與驗證 manifest 用的 `overlays/local`（kind）；staging / prod（Cloud SQL、Memorystore、Gateway、Cloud Armor、HPA / PDB、CI 自動部署、tracing）延後到有真實用戶之前（M7）。
+
+```
+deploy/k8s/
+├── base/                  api / notify / worker Deployment + Service、migrate Job、ServiceAccount、ConfigMap dbx-config
+├── components/
+│   ├── postgres/          postgres:16 StatefulSet（10 GB PVC）；local 與 demo 共用
+│   ├── redis/             redis:7，不持久化；在 dbx-config 加上 DBX_REDIS_URL
+│   ├── minio/             MinIO（只有 local）；在 dbx-config 加上 s3 的設定
+│   └── pg-backup/         每日 pg_dump 上傳 GCS 的 CronJob（只有 demo）
+└── overlays/
+    ├── local/             kind：上面全部 + 開發用的 Secret（值與 .env.example 相同）
+    └── demo/              GKE：postgres、redis、pg-backup；GCP 相關名稱從 gcp.env 讀入
+deploy/terraform/demo/     demo 的 GCP 資源（state 存在本地，不 commit）
+deploy/k8s/deploy.sh       render → 換 image → 先跑 migrate Job → 套用其餘資源 → 等 rollout
+deploy/k8s/forward.sh      port-forward api 8080 / 8443、notify 8081（local 另有 minio 9000）
+deploy/smoke.sh            兩個裝置經 port-forward 同步的煙霧測試
+```
+
+- **image**：base 寫 `image: dbx-server`，`deploy.sh` 在 render 後換成實際的 image（local：`dbx-server:<sha>` 經 `kind load`；demo：Artifact Registry 的 `<repo>/server:<sha>`）。
+- **migrate**：Job 不可變更，所以 `deploy.sh` 先刪掉舊的 `dbx-migrate` Job、只套用它、等它完成，再套用其餘資源。舊版 pod 在 migration 跑完到 rollout 結束之間仍在服務，所以 migration 必須與前一版程式相容（只加不刪；刪欄位分兩次部署）。
+- **Secrets**：local 由 kustomize `secretGenerator` 產生（開發用的值）。demo 不用 Secret Manager CSI driver（它掛的是檔案，而程式只讀環境變數）：Terraform 產生隨機的 PostgreSQL 密碼與 JWT 金鑰存進 Secret Manager，`deploy.sh` 用 `gcloud secrets versions access` 讀出後 `kubectl apply` 成 `dbx-secrets`（`DBX_DATABASE_URL`、`DBX_JWT_SIGNING_KEY`）與 `dbx-postgres`（`POSTGRES_PASSWORD`）。這兩個值也會在 Terraform 的本地 state 裡，state 檔不 commit。
+- **GCP 名稱**：overlay 不寫死 project。`make demo-config` 把 `terraform output` 寫成 `overlays/demo/gcp.env`（不 commit），kustomize 的 `replacements` 把它填進 `dbx-config`（bucket、signer）與 ServiceAccount 的 `iam.gke.io/gcp-service-account` annotation。
+- **Workload Identity**：KSA `dbx-server` → GSA `dbx-server`（blocks bucket 的 `storage.objectAdmin`、對自己的 `serviceAccountTokenCreator`）；KSA `dbx-backup` → GSA `dbx-backup`（只能寫 backups bucket）。節點用專屬的 GSA（log / metric 寫入、Artifact Registry 讀取），不用 Compute Engine 預設帳號。
+- **安全設定**：所有 pod 以非 root、唯讀 root filesystem、`drop: [ALL]`、`seccompProfile: RuntimeDefault` 執行；`terminationGracePeriodSeconds` api / worker 40 秒、notify 60 秒（§12.2）。
+- **第一次建立 demo**：
+  1. 建一個有帳單的 GCP project（`gcloud projects create` + 連結帳單帳戶），`gcloud auth login` 與 `gcloud auth application-default login`。
+  2. `cd deploy/terraform/demo`，複製 `terraform.tfvars.example` 為 `terraform.tfvars` 填入 `project_id`，`terraform init && terraform apply`（建立 node pool 時就有 1 台節點在計費）。
+  3. `make demo-config demo-creds demo-deploy`，另開一個終端機 `make demo-forward`（先 `make down`），然後 `make smoke`，瀏覽器開 `http://localhost:8080`。
+  4. 不用時 `make demo-stop`，要用前 `make demo-start`（3～5 分鐘）。整個拆掉是 `terraform destroy`：先確認資料不需要了，`kubectl delete namespace dbx` 讓 PostgreSQL 的 PD 隨 PVC 刪除（直接刪叢集的話 PD 會留下來繼續計費），再 destroy。
+- **完成標準（M6）**：`make kind-up && make k8s-forward` 後 `deploy/smoke.sh` 通過；demo 上 `make demo-deploy && make demo-forward` 後同一個 smoke 通過，並在瀏覽器（`http://localhost:8080`）完成上傳 / 下載（驗證 GCS 的 CORS 與簽章）。CI 以 kind 跑同一個 smoke。
 
 ---
 
@@ -1607,7 +1643,8 @@ dropboxlike/
 | **M5a：營運** | 版本清理與 block GC worker、對帳（§10.3）、`journal_floor`（§5.3）、裝置管理與即時撤銷（§9.1）、取消分享（§8.1）、角色快取（§8.2）、Prometheus 指標與告警規則（§11.4）、admin CLI（§13.4） | worker 在 e2e 中清掉過期版本與 block 且不刪到任何仍被引用的內容；撤銷的裝置立即被拒；取消分享後 owner 不重傳、成員保留改過的檔案 |
 | **M5b：Web** | REST gateway（grpc-gateway）、Web session（HttpOnly cookie）、Web 前端（React + Vite + shadcn/ui + TanStack Query，build 結果以 Go embed 由 api 提供，同一個 image）、瀏覽器端 FastCDC 上傳、notify 的瀏覽器認證（§7.9） | 在瀏覽器完成瀏覽 / 上傳 / 下載 / 改名 / 刪除 / 版本還原 / 回收站 / 分享 / 裝置撤銷；上傳的 block 與桌面客戶端去重 |
 | **M5c：客戶端與邀請** | 邀請 / 接受流程（§8.1）、Device Authorization Grant（§9.2）、keychain（§9.3）；客戶端頻寬限速與下載續傳（§7.6） | 新成員必須接受邀請才掛載；桌面客戶端不輸入密碼即可在瀏覽器核准登入；中斷的大檔下載只補傳缺少的 block；可上線的 beta 版 |
-| **M6：上 GCP** | `gcs` BlobStore 實作、Terraform、Kustomize overlays（含 demo，§12.7）、CI/CD、Cloud SQL / Memorystore 接線 | staging 環境在 GKE 上通過同一套 e2e 測試 |
+| **M6：上 GCP（demo）** | `gcs` BlobStore 實作、Kustomize base 與 `overlays/local`（kind）/ `overlays/demo`、demo 的 Terraform、部署腳本與 smoke 測試（§12.7、§12.8） | kind 與 demo 都通過 smoke 測試，demo 上可用瀏覽器上傳下載；CI 以 kind 跑 smoke |
+| **M7：正式環境**（延後） | staging / prod：Cloud SQL + Auth Proxy、Memorystore、GKE Gateway + 網域 + Cloud Armor、HPA / PDB、CI/CD 自動部署、OTel tracing、可對遠端環境執行的黑箱 e2e | staging 在 GKE 上通過黑箱 e2e |
 
 ### 13.3 測試策略
 

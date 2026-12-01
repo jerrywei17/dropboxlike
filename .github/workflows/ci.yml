@@ -44,3 +44,36 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: make image
+
+  # The same manifests as GKE demo, on kind, with the smoke test
+  # (design.md §12.8).
+  k8s:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: hashicorp/setup-terraform@v3
+      - name: Terraform format and validate
+        run: |
+          terraform -chdir=deploy/terraform/demo fmt -check
+          terraform -chdir=deploy/terraform/demo init -backend=false -input=false
+          terraform -chdir=deploy/terraform/demo validate
+      - run: make k8s-render
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: dbx
+      - run: make kind-up
+      - name: Smoke test through port-forwards
+        run: |
+          make k8s-forward > forward.log 2>&1 &
+          for i in $(seq 30); do curl -fsS localhost:8080/readyz && curl -fsS localhost:8081/readyz && curl -fsS localhost:9000/minio/health/live && break; sleep 2; done
+          make smoke
+      - name: Cluster state
+        if: failure()
+        run: |
+          kubectl -n dbx get pods -o wide
+          kubectl -n dbx logs deploy/api --tail=100 || true
+          kubectl -n dbx logs deploy/notify --tail=50 || true
+          cat forward.log || true

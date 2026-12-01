@@ -1,0 +1,3 @@
+# Written by `make demo-config` from the Terraform outputs.
+gcp.env
+backup.env

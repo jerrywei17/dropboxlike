@@ -1,0 +1,53 @@
+# Lowest-cost GKE environment (design.md §12.7, §12.8): PostgreSQL and Redis
+# in the cluster, GCS for blocks, no load balancer (reach it with `make
+# demo-forward`). Project-specific names come from gcp.env, which `make
+# demo-config` writes from the Terraform outputs; the secrets dbx-secrets and
+# dbx-postgres are applied by deploy/k8s/deploy.sh from Secret Manager.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: dbx
+
+resources:
+  - namespace.yaml
+  - ../../base
+
+components:
+  - ../../components/postgres
+  - ../../components/redis
+  - ../../components/pg-backup
+
+configMapGenerator:
+  - name: dbx-config
+    behavior: merge
+    envs:
+      - gcp.env # DBX_BLOB_BUCKET, DBX_BLOB_SIGNER
+    literals:
+      - DBX_BLOB_BACKEND=gcs
+      - DBX_WEB_URL=http://localhost:8080
+      - DBX_WEB_NOTIFY_URL=ws://localhost:8081
+      - DBX_WEB_ORIGINS=localhost:8080
+  - name: dbx-backup-config
+    envs:
+      - backup.env # BACKUP_BUCKET, BACKUP_SA
+
+# Workload Identity: each ServiceAccount acts as its Google service account.
+replacements:
+  - source: { kind: ConfigMap, name: dbx-config, fieldPath: data.DBX_BLOB_SIGNER }
+    targets:
+      - select: { kind: ServiceAccount, name: dbx-server }
+        fieldPaths: ["metadata.annotations.[iam.gke.io/gcp-service-account]"]
+        options: { create: true }
+  - source: { kind: ConfigMap, name: dbx-backup-config, fieldPath: data.BACKUP_SA }
+    targets:
+      - select: { kind: ServiceAccount, name: dbx-backup }
+        fieldPaths: ["metadata.annotations.[iam.gke.io/gcp-service-account]"]
+        options: { create: true }
+
+# Small requests: everything has to fit on one e2-medium next to GKE's own
+# pods (design.md §12.7).
+patches:
+  - target: { kind: Deployment, name: api }
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/limits/memory
+        value: 384Mi

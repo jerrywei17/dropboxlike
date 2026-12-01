@@ -4,7 +4,7 @@
 
 ## 專案現況
 
-Dropbox-like 多裝置文件同步系統（中型規模：數千～數萬用戶）。M0（開發環境）、M1（單裝置上傳下載）、M2（多裝置同步：journal、通知、三棵樹 Planner、daemon，design.md §7.8）已完成；**M3（衝突與版本）** 已實作：§6.4 全部衝突情境的 e2e、版本歷史與回收站（`ListRevisions` / `RestoreRevision` / `ListDeleted`，§6.7）、資料夾刪除帶 `cursor` 防止刪掉沒看過的變更、`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除的確認 / 拒絕流程。**M4（分享資料夾）** 已實作：`SharingService`（分享、成員、掛載，design.md §8.1）、掛載點是成員 root namespace 中帶 `mount_ns_id` 的資料夾列、客戶端每個 namespace 一個引擎（`Syncer`，§8.4）、viewer 唯讀規劃、多 namespace 通知訂閱。M5 分成兩步：**M5a（營運）** 已實作：worker 的版本清理 / block GC / 對帳（design.md §10.3）、`journal_floor`（§5.3）、`AccountService` 裝置管理與即時撤銷（§9.1）、`Unshare`（§8.1）、角色快取（§8.2）、Prometheus 指標與告警規則（§11.4）、`cmd/admin`（§13.4）。**M5b（Web）** 已實作（design.md §7.9）：api 內的 REST gateway（grpc-gateway，經 in-process gRPC 連線）、HttpOnly cookie 的 Web session、React SPA（embed 進 api）、瀏覽器端 FastCDC 上傳（與 Go 以 golden 檔對齊）、notify 的瀏覽器認證（subprotocol）。**M5c（客戶端與邀請）** 已實作：分享改為「邀請 → 接受」（`namespace_invites`，design.md §8.1）、Device Authorization Grant（`client login` 在 Web 的 `/device` 核准，§9.2）、token 存 OS keychain（§9.3）、頻寬限速與下載續傳（§7.6）。下一步是 **M6（上 GCP）**。
+Dropbox-like 多裝置文件同步系統（中型規模：數千～數萬用戶）。M0（開發環境）、M1（單裝置上傳下載）、M2（多裝置同步：journal、通知、三棵樹 Planner、daemon，design.md §7.8）已完成；**M3（衝突與版本）** 已實作：§6.4 全部衝突情境的 e2e、版本歷史與回收站（`ListRevisions` / `RestoreRevision` / `ListDeleted`，§6.7）、資料夾刪除帶 `cursor` 防止刪掉沒看過的變更、`.syncignore`（§7.5）、選擇性同步（§7.7）、大量刪除的確認 / 拒絕流程。**M4（分享資料夾）** 已實作：`SharingService`（分享、成員、掛載，design.md §8.1）、掛載點是成員 root namespace 中帶 `mount_ns_id` 的資料夾列、客戶端每個 namespace 一個引擎（`Syncer`，§8.4）、viewer 唯讀規劃、多 namespace 通知訂閱。M5 分成兩步：**M5a（營運）** 已實作：worker 的版本清理 / block GC / 對帳（design.md §10.3）、`journal_floor`（§5.3）、`AccountService` 裝置管理與即時撤銷（§9.1）、`Unshare`（§8.1）、角色快取（§8.2）、Prometheus 指標與告警規則（§11.4）、`cmd/admin`（§13.4）。**M5b（Web）** 已實作（design.md §7.9）：api 內的 REST gateway（grpc-gateway，經 in-process gRPC 連線）、HttpOnly cookie 的 Web session、React SPA（embed 進 api）、瀏覽器端 FastCDC 上傳（與 Go 以 golden 檔對齊）、notify 的瀏覽器認證（subprotocol）。**M5c（客戶端與邀請）** 已實作：分享改為「邀請 → 接受」（`namespace_invites`，design.md §8.1）、Device Authorization Grant（`client login` 在 Web 的 `/device` 核准，§9.2）、token 存 OS keychain（§9.3）、頻寬限速與下載續傳（§7.6）。**M6（上 GCP，只做 demo）** 進行中：Kustomize base + components + `overlays/local`（kind）/ `overlays/demo`、demo 的 Terraform、`deploy/k8s/deploy.sh` 與 `deploy/smoke.sh`（design.md §12.8）；staging / prod、Gateway、Cloud SQL / Memorystore、tracing 延到 M7。
 完整設計見 `docs/design.md`，實作前先讀相關章節；設計若需變更，先更新文檔再改程式。
 
 - 溝通與文檔使用繁體中文；程式碼、識別字、commit message 使用英文。
@@ -70,8 +70,9 @@ migrations/                 SQL migrations（goose，embed 進 binary）
 test/e2e/                   多客戶端同步情境測試
 deploy/compose.yaml         本地開發環境（profile app：伺服器角色；profile obs：Prometheus :9090）
 deploy/prometheus/          Prometheus 設定與告警規則 alerts.yml
-deploy/k8s/{base,overlays}  Kustomize manifests
-deploy/terraform/           GCP 資源
+deploy/k8s/{base,components,overlays}  Kustomize（design.md §12.8）：components 是叢集內的 postgres / redis / minio / pg-backup；deploy.sh（先 migrate 再其餘）、forward.sh
+deploy/terraform/demo/      demo 的 GCP 資源（state 在本地、不 commit）
+deploy/smoke.sh             兩個裝置經 localhost 同步的煙霧測試（compose、kind、demo 共用）
 Dockerfile                  伺服器 image（distroless、非 root）
 ```
 
@@ -93,6 +94,11 @@ go test ./internal/lifecycle -run TestReadyz   # 跑單一測試
 make web-build         # 建置 Web 前端到 web/dist（make run-api / build 會 embed 它）
 make web-dev           # Vite :5173（/api 代理到 run-api；即時更新另需 run-notify）
 make test-web          # 前端測試（FastCDC 對 Go golden 檔、路徑）
+make kind-up           # kind 叢集部署 overlays/local（kind 用 go install sigs.k8s.io/kind@latest 安裝）
+make k8s-forward       # port-forward 到 compose 相同的 port（先 make down）；make smoke 跑煙霧測試
+make k8s-render        # render 所有 overlay 檢查 manifest
+make demo-config / demo-creds / demo-deploy / demo-forward   # demo（先在 deploy/terraform/demo terraform apply）
+make demo-start / demo-stop   # demo node pool 縮放 1 / 0
 ```
 
 客戶端（伺服器 gRPC 在 `localhost:8443`，h2c 明文；notify 在 `ws://localhost:8081`，login 時預設由 `--server` 推得；密碼可用 `DBX_PASSWORD` 給；token 預設存 OS keychain，沒有時退回 `credentials.json`，`--token-store file` 可強制）：

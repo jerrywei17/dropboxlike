@@ -105,7 +105,7 @@ services:
 
   # profile "obs": Prometheus with the alert rules (design.md §11.4) at
   # http://localhost:9090. Start with `docker compose --profile app --profile obs up`.
-  # Tracing (otel-collector, jaeger) and Grafana come with M6.
+  # Tracing (otel-collector, jaeger) and Grafana come with M7 (design.md §13.2).
   prometheus:
     image: prom/prometheus:v3.5.0
     volumes:

@@ -1,0 +1,8 @@
+# Daily pg_dump to GCS for demo, where PostgreSQL runs in the cluster
+# (design.md §12.7); the bucket deletes dumps after 7 days. The overlay
+# generates dbx-backup-config (BACKUP_BUCKET) and fills in the Workload
+# Identity annotation of the dbx-backup ServiceAccount.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - pg-backup.yaml

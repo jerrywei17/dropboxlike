@@ -1,0 +1,4 @@
+# Copy to terraform.tfvars (not committed) and fill in.
+project_id = "my-dbx-demo"
+# region   = "asia-east1"
+# zone     = "asia-east1-b"

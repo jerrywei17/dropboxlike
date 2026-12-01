@@ -1,0 +1,7 @@
+# In-cluster PostgreSQL for local (kind) and demo (design.md §12.7); staging /
+# prod use Cloud SQL instead. The password is POSTGRES_PASSWORD in the
+# dbx-postgres Secret, which the overlay provides.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - postgres.yaml

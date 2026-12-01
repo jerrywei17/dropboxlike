@@ -1,0 +1,28 @@
+# Shared by every environment (design.md §12.8). Overlays add the
+# dependencies (components/) and the environment's settings and secrets.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: dropboxlike
+    includeSelectors: false
+
+resources:
+  - serviceaccount.yaml
+  - migrate.yaml
+  - api.yaml
+  - notify.yaml
+  - worker.yaml
+
+# Settings common to every environment; overlays and components merge theirs
+# in. Secrets (DBX_DATABASE_URL, DBX_JWT_SIGNING_KEY, ...) are in dbx-secrets.
+configMapGenerator:
+  - name: dbx-config
+    literals:
+      - DBX_LOG_FORMAT=json
+      - DBX_LOG_LEVEL=info
+      - DBX_GRPC_ADDR=:8443
+      - DBX_SHUTDOWN_DRAIN=5s
+      - DBX_SHUTDOWN_TIMEOUT=25s
+      - DBX_DEFAULT_QUOTA_BYTES=1099511627776

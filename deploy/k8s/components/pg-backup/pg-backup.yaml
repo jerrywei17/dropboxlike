@@ -1,0 +1,80 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dbx-backup
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: pg-backup
+  labels:
+    app.kubernetes.io/name: pg-backup
+    app.kubernetes.io/component: backup
+spec:
+  schedule: "17 3 * * *" # UTC
+  # The nodes may be scaled to zero while idle: run a missed backup when they
+  # come back, but only once.
+  startingDeadlineSeconds: 86400
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: pg-backup
+            app.kubernetes.io/component: backup
+        spec:
+          serviceAccountName: dbx-backup
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            fsGroup: 999
+            seccompProfile: { type: RuntimeDefault }
+          # Dump into a shared volume, then upload with gcloud: the postgres
+          # image has no gcloud, the gcloud image no pg_dump.
+          initContainers:
+            - name: dump
+              image: postgres:16
+              command: ["sh", "-c", "pg_dump -h postgres -U dbx -d dbx -Fc -f /backup/dbx.dump"]
+              env:
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef: { name: dbx-postgres, key: POSTGRES_PASSWORD }
+              securityContext: &container-security
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              resources:
+                requests: { cpu: 20m, memory: 64Mi }
+                limits: { memory: 256Mi }
+              volumeMounts:
+                - { name: backup, mountPath: /backup }
+          containers:
+            - name: upload
+              image: gcr.io/google.com/cloudsdktool/google-cloud-cli:slim
+              command:
+                - sh
+                - -c
+                - gcloud storage cp /backup/dbx.dump "gs://${BACKUP_BUCKET}/dbx-$(date -u +%Y%m%dT%H%M%SZ).dump"
+              envFrom:
+                - configMapRef: { name: dbx-backup-config }
+              env:
+                - name: CLOUDSDK_CONFIG
+                  value: /tmp/gcloud
+              securityContext: *container-security
+              resources:
+                requests: { cpu: 20m, memory: 128Mi }
+                limits: { memory: 512Mi }
+              volumeMounts:
+                - { name: backup, mountPath: /backup }
+                - { name: tmp, mountPath: /tmp }
+          volumes:
+            - name: backup
+              emptyDir: {}
+            - name: tmp
+              emptyDir: {}
