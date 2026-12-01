@@ -28,7 +28,7 @@ Dropbox-like 多裝置文件同步系統（中型規模：數千～數萬用戶�
 | 物件儲存 | MinIO | GCS |
 | 入口 | 直接開 port | GKE Gateway + Cloud Armor |
 | 憑證 / secrets | `.env`（不 commit） | Workload Identity、Secret Manager |
-| 部署定義 | compose | Terraform + Kustomize（`deploy/k8s/overlays/{local,staging,prod}`） |
+| 部署定義 | compose | Terraform + Kustomize（`deploy/k8s/overlays/{local,demo,staging,prod}`；demo 是最低成本環境，見 design.md §12.7） |
 
 **可攜性規則**（新增程式時必須遵守，否則會卡住上 GKE）：
 - 設定只從 `DBX_*` 環境變數讀取；不寫死 host、bucket、憑證；新增變數時同步更新 `.env.example` 與 design.md §12.6。

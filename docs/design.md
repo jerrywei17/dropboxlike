@@ -1443,6 +1443,7 @@ flowchart LR
 - **環境隔離**：staging 與 prod 分別使用不同的 GCP project。
 - **CI/CD**：GitHub Actions 透過 Workload Identity Federation 登入 GCP（不存服務帳號金鑰）→ build 並 push 到 Artifact Registry → 執行 migrate Job → `kubectl apply -k deploy/k8s/overlays/<env>`（之後可改用 Cloud Deploy 或 Argo CD）。
 - **為什麼用 Kustomize 不用 Helm**：只有一個應用程式、不需要對外發佈 chart，Kustomize 的 base + overlay 足夠，也比較好讀。
+- **Demo 環境**：少數人試用時用 `overlays/demo`（zonal Standard + Spot、叢集內 PostgreSQL / Redis、不建負載平衡器），見 §12.7。
 - **上 GKE 前的驗證（選用）**：`deploy/k8s/overlays/local` 搭配 kind，在本地叢集以 MinIO / Postgres container 套用同一套 manifests，先抓 manifest 錯誤。
 
 **選用 GCP 代管服務對其他章節的影響**（已反映在對應章節）：
@@ -1480,6 +1481,71 @@ flowchart LR
 
 `.env.example` 的 host 位址是給「服務在 host 上執行」用的（`localhost`）；`make up` 啟動的容器在 `deploy/compose.yaml` 中覆寫成容器內位址（`postgres`、`redis`、`minio`），但 `DBX_BLOB_PUBLIC_ENDPOINT` 仍是 `http://localhost:9000`。
 
+### 12.7 Demo 環境（`overlays/demo`）
+
+給少數幾個人試用、展示用的最低成本環境。**和 staging / prod 用同一個 image、同一份 `deploy/k8s/base`**，差異只在 overlay 與 Terraform 變數；程式碼不為 demo 分支。§12.5 描述的是正式環境，demo 刻意放棄高可用與部分防護換取成本。
+
+| 元件 | staging / prod（§12.5） | demo |
+|------|--------------------------|------|
+| GCP project | 各環境獨立 | 獨立的 demo project（與 dev 的測試 bucket 分開） |
+| 叢集 | Autopilot、regional | **GKE Standard、zonal**（每個帳單帳戶第一個叢集的管理費由免費額度抵掉）；一個 node pool，1～2 台 `e2-medium` **Spot**，開機磁碟 30 GB `pd-standard` |
+| PostgreSQL | Cloud SQL regional HA + Auth Proxy | **叢集內 `postgres:16` StatefulSet**，10 GB PD（與 `overlays/local` 共用同一份 manifest）；`DBX_DATABASE_URL` 指向 `postgres:5432`，密碼放 Secret Manager |
+| PostgreSQL 備份 | Cloud SQL 自動備份 + PITR | CronJob 每日 `pg_dump` 上傳到 GCS（Workload Identity），保留 7 天 |
+| Redis | Memorystore Standard | **叢集內 `redis:7`**，不持久化（Redis 本來就可丟失，§3、§10.2） |
+| 物件儲存 | GCS | GCS（同樣用 `gcs` backend，單一 region bucket） |
+| 入口 / TLS | GKE Gateway + Google-managed 憑證 | **不建負載平衡器**，見下方「入口」 |
+| Cloud Armor | 有 | 無（限流仍在應用程式內） |
+| 副本 | api / notify 有 HPA，PDB、跨 zone topology spread | api / notify / worker 各 1 個；不設 HPA；**不設 PDB**（單一副本的 PDB 會擋住節點 drain） |
+| 可觀測性 | Managed Prometheus、Cloud Trace、Cloud Logging | Cloud Logging（免費額度內）；Managed Prometheus 抓取間隔放寬到 60 秒或不啟用；不開 tracing |
+| migrations、image | migrate Job、Artifact Registry | 同左 |
+
+**入口**：Web 前端必須在安全環境（HTTPS 或 `localhost`）執行——`crypto.subtle`（block hash）與 `navigator.locks`（refresh 序列化，§7.9）在一般 HTTP 頁面不存在；桌面客戶端走明文 h2c 雖然能連，但 token 會明文經過網路。所以不建負載平衡器時，入口只用以下兩種之一：
+
+1. **`kubectl port-forward`（預設）**：只給操作者自己展示。轉發 api 的 `8080`（Web / REST）、`8443`（gRPC）與 notify 的 `8081`；`localhost` 本身就是安全環境。設定值與本地相同：`DBX_WEB_URL=http://localhost:8080`、`DBX_WEB_NOTIFY_URL=ws://localhost:8081`、`DBX_WEB_ORIGINS=localhost:8080`。
+2. **Cloudflare Tunnel（選用，要給別人連時）**：叢集內一個 `cloudflared` Deployment 主動往外連，不需要公開 IP 與憑證管理；需要一個放在 Cloudflare 的網域。`www.` / `api.` / `notify.<demo-domain>` 分別對應 api 的 HTTP、api 的 gRPC 與 notify。Cloudflare 會帶 `X-Forwarded-Proto: https`，Web session cookie 因此設 `Secure`。WebSocket 的閒置上限 100 秒，客戶端每 30 秒 ping 不受影響。**gRPC 經 tunnel（origin 為 h2c）尚未驗證**，採用前先用 `bin/client` 實測。
+
+兩種方式都不經過入口傳 block：presigned URL 直連 GCS。GCS bucket 的 CORS（§7.9）要加入 demo 的 Web 來源（`http://localhost:8080` 或 `https://www.<demo-domain>`）。
+
+**閒置時**：node pool 縮到 0（`gcloud container clusters resize --num-nodes 0`），PD 與 GCS 保留，費用只剩儲存；要 demo 時再縮回 1。
+
+**限制**（只適合展示，不放真實用戶資料）：
+- 不是高可用：Spot 節點被回收時所有服務中斷約一兩分鐘（PD 在同一 zone 重新掛載，資料不丟；客戶端會重試並在重連後以 `ListChanges` 補齊）。
+- PostgreSQL 的 RPO 是一天（每日 `pg_dump`），不是 §10.4 的 15 分鐘。
+- 沒有 Cloud Armor，只靠應用程式內的限流。
+
+**估計月費**（2026-12 以 Cloud Billing Catalog API 查到的牌價計算，每月 730 小時；Spot 價格 Google 最多每 30 天調整一次，免費額度不在 API 中，依官方說明）：
+
+| 項目 | us-central1 | asia-east1 |
+|------|-------------|------------|
+| GKE Standard zonal 管理費（$0.10 / 小時） | 0（每個帳單帳戶每月 $74.40 免費額度） | 0 |
+| `e2-medium` Spot 節點（計費為 1 vCPU + 4 GB），每台 | 14.7 | 15.1 |
+| 節點外部 IP（Spot VM $0.0025 / 小時），每台 | 1.8 | 1.8 |
+| 節點開機磁碟：**改成 30 GB `pd-standard`**（GKE 預設 100 GB `pd-balanced` 要 $10 / 台） | 0～1.2 | 0～1.2 |
+| PostgreSQL PD 10 GB `pd-balanced`（$0.10 / GB） | 1 | 1 |
+| GCS（us 區前 5 GB 免費，之後 $0.02 / GB；對外流量前 100 GB 免費）、Artifact Registry、Secret Manager、Logging | ≈ 0～2 | ≈ 0～2 |
+| 入口（port-forward / Cloudflare Tunnel） | 0（tunnel 另需網域，約 $10 / 年） | 0 |
+| **合計：1 台節點** | **約 18～21** | **約 18～21** |
+| **合計：2 台節點** | **約 35～39** | **約 36～40** |
+
+一台 `e2-medium` 的可配置量約 0.94 vCPU / 2.8 GB，扣掉 GKE 系統 Pod（kube-dns、logging agent 等）後要放下 api / notify / worker / PostgreSQL / Redis 很緊；先用 1 台並把各 Pod 的 requests 設小，排不下再加第 2 台（或改 1 台 `e2-standard-2` Spot，約 $29）。
+
+上表是 24 小時整月開著（730 小時）的費用。實際按秒計費：一台 Spot 節點連外部 IP 每小時約 $0.023；節點縮到 0 時，節點、外部 IP 與開機磁碟都不收費，只剩 PostgreSQL 的 PD（$1 / 月）與 GCS 儲存量，GKE 管理費照算但由免費額度抵掉。以 1 台節點、us-central1 換算：
+
+| 使用方式 | 節點時數 / 月 | 月費（USD，約） |
+|----------|---------------|-----------------|
+| 24 小時不關 | 730 | 18～21 |
+| 平日每天 8 小時 | ~176 | 5～6 |
+| 每週 demo 一次、每次 3 小時 | ~13 | 1.5～2 |
+| 完全不開 | 0 | ~1 |
+
+縮回 1 台後要等 3～5 分鐘（節點開機 + Pod 就緒），demo 前先開。Spot 可能在 demo 中途被回收；重要場合可臨時改用一般節點（`e2-medium` 每小時約 $0.034）。
+
+節點、外部 IP 與 PD 依「開著多久 / 配置多大」計費，和用量無關，是主要的固定成本；GCS（儲存量、請求數、超過免費額度後對外流量約 $0.12 / GB）、Logging、Managed Prometheus（$0.06 / 百萬樣本）才依用量計費，demo 規模下趨近於零。
+
+對照：照 §12.5 的規格開一套環境，us-central1 約 $240 / 月、asia-east1 約 $260 / 月。其中 Cloud SQL HA 1 vCPU / 3.75 GB 約 $102（兩區同價），Memorystore Standard 1 GB 約 $47（台灣 $59），Autopilot Pod 約 $58（台灣 $67），全球 LB 轉發規則 $18，Cloud Armor 約 $8。
+
+**升級到 staging / prod**：換 overlay 與 Terraform 變數（啟用 Cloud SQL、Memorystore、Gateway、Cloud Armor），改 `DBX_DATABASE_URL`、`DBX_REDIS_URL`、`DBX_WEB_*`；demo 的資料庫可以用 `pg_dump` 匯入 Cloud SQL，GCS 物件沿用（或跨 bucket 複製）。若不想自己維護 PostgreSQL 備份，折衷方案是 Cloud SQL Enterprise 版的 `db-f1-micro`（非 HA，$0.0105 / 小時約 $7.7 / 月加磁碟 $0.17 / GB，不用時可停機只收磁碟費）——注意新建執行個體的預設版本是 Enterprise Plus，不支援共用核心；`max_connections` 約 25，各角色的 pgx 連線池加總要低於它。
+
 ---
 
 ## 13. 專案結構與里程碑
@@ -1516,7 +1582,7 @@ dropboxlike/
 │   ├── compose.yaml       # 本地開發（§12.3）
 │   ├── k8s/
 │   │   ├── base/          # Deployment、Service、CronJob、Job 等共用 manifests
-│   │   └── overlays/      # local（kind）、staging、prod
+│   │   └── overlays/      # local（kind）、demo（§12.7）、staging、prod
 │   └── terraform/         # GCP 資源：VPC、GKE、Cloud SQL、Memorystore、GCS、IAM、Artifact Registry
 ├── Dockerfile             # 伺服器 image（所有角色共用）
 ├── Makefile               # deps / up / down / test / migrate 等
@@ -1541,7 +1607,7 @@ dropboxlike/
 | **M5a：營運** | 版本清理與 block GC worker、對帳（§10.3）、`journal_floor`（§5.3）、裝置管理與即時撤銷（§9.1）、取消分享（§8.1）、角色快取（§8.2）、Prometheus 指標與告警規則（§11.4）、admin CLI（§13.4） | worker 在 e2e 中清掉過期版本與 block 且不刪到任何仍被引用的內容；撤銷的裝置立即被拒；取消分享後 owner 不重傳、成員保留改過的檔案 |
 | **M5b：Web** | REST gateway（grpc-gateway）、Web session（HttpOnly cookie）、Web 前端（React + Vite + shadcn/ui + TanStack Query，build 結果以 Go embed 由 api 提供，同一個 image）、瀏覽器端 FastCDC 上傳、notify 的瀏覽器認證（§7.9） | 在瀏覽器完成瀏覽 / 上傳 / 下載 / 改名 / 刪除 / 版本還原 / 回收站 / 分享 / 裝置撤銷；上傳的 block 與桌面客戶端去重 |
 | **M5c：客戶端與邀請** | 邀請 / 接受流程（§8.1）、Device Authorization Grant（§9.2）、keychain（§9.3）；客戶端頻寬限速與下載續傳（§7.6） | 新成員必須接受邀請才掛載；桌面客戶端不輸入密碼即可在瀏覽器核准登入；中斷的大檔下載只補傳缺少的 block；可上線的 beta 版 |
-| **M6：上 GCP** | `gcs` BlobStore 實作、Terraform、Kustomize overlays、CI/CD、Cloud SQL / Memorystore 接線 | staging 環境在 GKE 上通過同一套 e2e 測試 |
+| **M6：上 GCP** | `gcs` BlobStore 實作、Terraform、Kustomize overlays（含 demo，§12.7）、CI/CD、Cloud SQL / Memorystore 接線 | staging 環境在 GKE 上通過同一套 e2e 測試 |
 
 ### 13.3 測試策略
 
